@@ -1,6 +1,8 @@
 # Plan: actualización diaria automática y despliegue público
 
-- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-3 hechas (ver ADR 0002 para dos desviaciones de la fase 2; ADR 0003 para la elección de BM25).
+- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-4 hechas (ADR 0002: dos desviaciones de la fase 2; ADR 0003: elección de BM25; ADR 0004: hosting gratuito y worker).
+- **Revisión (2026-12-21):** coste cero. La sección 4 sustituye al hosting en VPS (fases 4, 6 y 7
+  y decisiones 1-2 de la sección 3).
 - **Fecha:** 2026-12-21
 - **Objetivo:** los datos se actualizan solos una vez al día y la app está desplegada en una URL
   pública con HTTPS, para que otras personas la prueben (prototipo en producción, no producto).
@@ -262,3 +264,68 @@ Cada fase termina con tests en verde, un commit (sin coautoría de Claude) y, cu
 4. **Límites:** 10 preguntas al día por usuario y tope global de ~150 al día (recomendado), o tus cifras.
 5. **API pública:** en la v1 solo la UI es pública (recomendado); la API REST con `/docs` podría abrirse más adelante con los mismos límites.
 6. **Orden:** fases 0 → 8 como están. Las fases 1-5 (datos) son independientes del despliegue (6-7), pero las haría en este orden para desplegar ya con la actualización diaria funcionando.
+
+---
+
+## 4. Revisión: despliegue 100 % gratuito (2026-12-21)
+
+El usuario prefiere **no pagar nada**. Revisé las capas gratuitas tal como están en diciembre de
+2026 y medí la app:
+
+- **Datos:** 42 MB en Postgres y ~125 MB en Qdrant (solo MiniLM).
+- **Buscador en CPU:** ~1,45 GB de RAM con MiniLM y el reranker, y ~3,4 s por búsqueda.
+
+### Opciones descartadas
+
+| Opción | Motivo |
+|---|---|
+| Hugging Face Spaces | Desde ~julio de 2026, los Spaces Docker/Gradio en cpu-basic exigen PRO en las cuentas nuevas. |
+| Oracle Always Free | En 2026 bajó a 2 OCPU / 12 GB. Recupera las VM inactivas (CPU p95 < 20 % durante 7 días, justo lo que hace una demo) y pide tarjeta. Queda como alternativa si se quiere aprender a administrar un servidor. |
+| Render, Koyeb, GCP e2-micro | 0,5-1 GB de RAM: no caben torch y los modelos. |
+
+### Arquitectura elegida (ninguna pieza pide tarjeta)
+
+| Pieza | Servicio gratuito | Límites relevantes |
+|---|---|---|
+| UI + agente (en el mismo proceso) | **Streamlit Community Cloud**: URL `*.streamlit.app` con HTTPS | ~1 GB garantizado y hasta ~2,7-3 GB. Se duerme tras 12 h sin visitas y la primera visita la despierta (~1 min). |
+| Postgres | **Neon Free** | 1 GB de almacenamiento (usamos 42 MB), 100 CU-h/mes y escala a cero tras 5 min. Se fija en 0,25 CU. |
+| Qdrant | **Qdrant Cloud Free** | 1 GB de RAM y 4 GB de disco. Se suspende tras 1 semana sin uso, pero el worker escribe a diario. Hay que crear el clúster con Qdrant ≥ 1.20 (BM25). |
+| Worker diario | **GitHub Actions** (cron) | Gratis en repos públicos. Desactiva los cron tras 60 días sin actividad en el repo; healthchecks.io avisaría. |
+| Avisos | healthchecks.io + bot de Telegram | Gratis. |
+| LLM | Groq (y Gemini de respaldo) | Sin cambios. |
+
+### Cambios en las fases
+
+- **Fase 4:** el worker corre en GitHub Actions, sin disco persistente. El estado de las descargas
+  (marca de agua, última descarga completa) se lee de `applied_runs` en Postgres además de
+  `data/raw`. Se añaden un comando único `pipeline`, la tabla `pipeline_runs`, un candado para no
+  ejecutar dos veces a la vez, y avisos por healthchecks.io y Telegram. **torch solo CPU** para el
+  runner y Streamlit Cloud (extras `cpu`/`gpu` de uv); en local se mantiene la GPU.
+- **Fase 5:** sin cambios.
+- **Fase 6:**
+  - La UI llama al agente **dentro del mismo proceso** cuando no hay `API_URL`. Streamlit Cloud
+    solo ejecuta un proceso. La API REST y el servidor MCP siguen en el repo para uso local.
+  - Configuración por variables o `st.secrets`: `DATABASE_URL` (con SSL) y `QDRANT_URL` +
+    `QDRANT_API_KEY`.
+  - Seguridad: rol de solo lectura en Neon para la app.
+  - Límites de uso guardados en Postgres: por usuario, un tope global y caché de respuestas.
+  - CI en GitHub Actions con Postgres y Qdrant como servicios.
+  - Si la RAM no alcanza, se pasa a **ONNX** (sin torch): el riesgo 7 pasa de mitigación a plan B.
+- **Fase 7:**
+  - Crear las cuentas: Neon, Qdrant Cloud, Streamlit Cloud, healthchecks.io y el bot de
+    Telegram. Las crea el usuario; los secretos van a GitHub Secrets y Streamlit Secrets, nunca
+    al chat.
+  - Restaurar `pg_dump` en Neon y el snapshot de Qdrant en Qdrant Cloud.
+  - Activar el cron.
+  - Sin Caddy, VPS ni dominio de pago: el HTTPS lo da `streamlit.app`.
+
+### Riesgos nuevos
+
+| # | Riesgo | Mitigación |
+|---|---|---|
+| 13 | Memoria de Streamlit Cloud (~1,5-1,8 GB con torch, garantizado solo ~1 GB) | Medir en el despliegue. Plan B: ONNX int8 (~0,6 GB). |
+| 14 | Arranque en frío tras 12 h sin visitas | Aviso en el README ("puede tardar ~1 min en despertar"). |
+| 15 | Los términos gratuitos cambian (ya pasó con HF y Oracle en 2026) | Todo es portable: el mismo código corre en local con docker compose y en un VPS. |
+| 16 | El cron se desactiva tras 60 días sin commits | healthchecks.io avisa si falta el ping diario y se reactiva con un clic. |
+
+**Coste:** 0 €.

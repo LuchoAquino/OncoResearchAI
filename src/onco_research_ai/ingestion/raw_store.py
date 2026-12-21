@@ -46,7 +46,7 @@ def save_run(
     Solo status="complete" es una descarga fiable (ver `latest_complete_run`).
     """
     started = datetime.now(UTC)
-    run_dir = root / source / started.strftime("%Y%m%dT%H%M%SZ")
+    run_dir = root / source / started.strftime(RUN_NAME_FMT)
     run_dir.mkdir(
         parents=True, exist_ok=False
     )  # nunca sobrescribir una descarga previa
@@ -141,12 +141,34 @@ def latest_complete_run(
     return runs[-1] if runs else None
 
 
-def watermark(source: str, root: Path = Path("data/raw")) -> date | None:
+RUN_NAME_FMT = "%Y%m%dT%H%M%SZ"  # nombre de carpeta = hora de inicio de la descarga
+
+
+def run_history(
+    source: str, root: Path = Path("data/raw"), applied: Iterable[tuple[str, str]] = ()
+) -> list[tuple[datetime, str]]:
+    """(inicio, modo) de las descargas fiables conocidas, de la más antigua a la más reciente.
+
+    Junta las del disco con las ya cargadas en Postgres (`applied`: pares (carpeta, modo) de la
+    tabla applied_runs). En el worker de GitHub Actions el disco empieza vacío cada día, así que
+    la historia sale de la base; en local, del disco (que puede tener descargas aún sin cargar).
+    """
+    known = {d.name: run_mode(d) for d in complete_runs(source, root)}
+    known.update({name: mode for name, mode in applied if name not in known})
+    return sorted(
+        (datetime.strptime(name[:16], RUN_NAME_FMT).replace(tzinfo=UTC), mode)
+        for name, mode in known.items()
+    )
+
+
+def watermark(
+    source: str, root: Path = Path("data/raw"), applied: Iterable[tuple[str, str]] = ()
+) -> date | None:
     """Desde qué fecha pedir cambios: inicio de la última descarga fiable menos el solape."""
-    last = latest_complete_run(source, root)
-    if last is None:
+    history = run_history(source, root, applied)
+    if not history:
         return None
-    return run_started(last).date() - timedelta(days=OVERLAP_DAYS)
+    return history[-1][0].date() - timedelta(days=OVERLAP_DAYS)
 
 
 def choose_mode(
@@ -155,6 +177,7 @@ def choose_mode(
     supports_delta: bool,
     root: Path = Path("data/raw"),
     today: date | None = None,
+    applied: Iterable[tuple[str, str]] = (),
 ) -> tuple[str, date | None]:
     """Decide (modo, since) para una fuente. requested: "auto" | "delta" | "full".
 
@@ -163,16 +186,17 @@ def choose_mode(
     """
     if requested == "full" or not supports_delta:
         return "full", None
-    last_full = latest_complete_run(source, root, mode="full")
-    since = watermark(source, root)
-    if last_full is None or since is None:
+    history = run_history(source, root, list(applied))
+    fulls = [started for started, mode in history if mode == "full"]
+    if not fulls:
         if requested == "delta":
             logger.warning(
                 "%s: no hay descarga completa previa; se hace completa", source
             )
         return "full", None
+    since = history[-1][0].date() - timedelta(days=OVERLAP_DAYS)
     if requested == "auto":
-        age = (today or datetime.now(UTC).date()) - run_started(last_full).date()
+        age = (today or datetime.now(UTC).date()) - fulls[-1].date()
         if age.days >= FULL_EVERY_DAYS:
             return "full", None
     return "delta", since
@@ -199,9 +223,7 @@ def prune_runs(
         if d in keep or d.name >= newest_full:
             continue
         try:
-            started = datetime.strptime(d.name[:16], "%Y%m%dT%H%M%SZ").replace(
-                tzinfo=UTC
-            )
+            started = datetime.strptime(d.name[:16], RUN_NAME_FMT).replace(tzinfo=UTC)
         except ValueError:
             continue  # no es una carpeta de descarga: no se toca
         if (now - started).days >= keep_days:

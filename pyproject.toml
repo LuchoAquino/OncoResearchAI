@@ -26,6 +26,12 @@ dependencies = [
     "uvicorn[standard]>=0.54.0",
 ]
 
+[project.optional-dependencies]
+# torch solo CPU (servidores y GitHub Actions): `uv sync --extra cpu`. Sin el extra, torch viene de
+# PyPI con CUDA (desarrollo local con GPU; `--extra gpu` lo deja explícito). Ver docs/decisions/0004.
+cpu = ["torch==2.15.*"]
+gpu = ["torch==2.15.*"]
+
 [project.scripts]
 onco-research-ai = "onco_research_ai:main"
 
@@ -38,3 +44,14 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.4",
 ]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", extra = "cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

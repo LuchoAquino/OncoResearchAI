@@ -42,4 +42,5 @@ test:  ## Tests
 	uv run pytest -q
 lint:  ## Estilo y errores comunes
 	uv run ruff check . && uv run ruff format --check .
-pipeline: up ingest load quality index  ## Todo el flujo de datos de principio a fin
+pipeline:  ## Actualización diaria completa: descarga, carga, indexado y avisos (lo que corre en GitHub Actions)
+	uv run python -m onco_research_ai.pipeline --mode $(or $(MODE),auto)

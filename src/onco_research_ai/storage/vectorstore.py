@@ -93,7 +93,9 @@ TEXT_INDEX = TextIndexParams(
 
 
 def get_client() -> QdrantClient:
-    return QdrantClient(url=settings.qdrant_url, timeout=60)
+    return QdrantClient(
+        url=settings.qdrant_url, api_key=settings.qdrant_api_key or None, timeout=60
+    )
 
 
 def collection_name(model_key: str) -> str:

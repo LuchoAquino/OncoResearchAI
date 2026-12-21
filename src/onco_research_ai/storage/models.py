@@ -321,3 +321,26 @@ class IndexedDoc(Base):
     indexed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class PipelineRun(Base):
+    """Una ejecución de la actualización diaria (onco_research_ai.pipeline).
+
+    status: running | ok | warning (terminó, pero alguna descarga fue parcial) | failed.
+    La UI toma de aquí la fecha de "datos actualizados el ...": el último ok/warning.
+    """
+
+    __tablename__ = "pipeline_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(8), default="running")
+    trigger: Mapped[str] = mapped_column(
+        String(16), default="manual"
+    )  # schedule | manual
+    step: Mapped[str | None] = mapped_column(String(16))  # último paso empezado
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)

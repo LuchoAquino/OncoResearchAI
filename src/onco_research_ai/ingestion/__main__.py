@@ -45,13 +45,41 @@ def _source_meta(connector, client) -> dict:
         return {}
 
 
+def applied_runs(source: str) -> list[tuple[str, str]]:
+    """(carpeta, modo) de las descargas ya cargadas en Postgres. Sin base, lista vacía: entonces
+    solo cuenta lo que haya en disco."""
+    try:
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+
+        from onco_research_ai.storage.db import get_engine
+        from onco_research_ai.storage.models import AppliedRun
+
+        with Session(get_engine()) as s:
+            rows = s.execute(
+                select(AppliedRun.run_name, AppliedRun.mode).where(
+                    AppliedRun.source == source
+                )
+            )
+            return [tuple(r) for r in rows]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s: no se pudo leer applied_runs (%s)", source, exc)
+        return []
+
+
 def run_source(
     client, name: str, mode: str, root: Path, max_pages: int | None = None
 ) -> Path:
     """Descarga una fuente y devuelve la carpeta de la descarga."""
     connector = CONNECTORS[name]
     supports_delta = getattr(connector, "SUPPORTS_DELTA", False)
-    mode, since = choose_mode(connector.SOURCE, mode, supports_delta, root=root)
+    mode, since = choose_mode(
+        connector.SOURCE,
+        mode,
+        supports_delta,
+        root=root,
+        applied=applied_runs(connector.SOURCE) if supports_delta else (),
+    )
     logger.info(
         "Iniciando descarga %s de %s%s",
         mode,

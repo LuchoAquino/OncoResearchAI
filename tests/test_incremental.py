@@ -130,6 +130,24 @@ def test_choose_mode(tmp_path):
     assert choose_mode("demo", "auto", False, tmp_path, today) == ("full", None)
 
 
+def test_history_from_postgres_when_disk_is_empty(tmp_path):
+    """Worker en GitHub Actions: el disco empieza vacío y la historia viene de applied_runs."""
+    today = date(2026, 12, 21)
+    applied = [("20261216T060000Z", "full"), ("20261220T060000Z", "delta")]
+    assert watermark("demo", tmp_path, applied) == date(2026, 12, 18)
+    assert choose_mode("demo", "auto", True, tmp_path, today, applied) == (
+        "delta",
+        date(2026, 12, 18),
+    )
+    assert (
+        choose_mode("demo", "auto", True, tmp_path, date(2026, 12, 23), applied)[0]
+        == "full"
+    )
+    # lo que hay en disco y aún no se cargó también cuenta
+    fake_run(tmp_path, "20261221T060000Z", mode="delta")
+    assert watermark("demo", tmp_path, applied) == date(2026, 12, 19)
+
+
 # ---------- retención ----------
 
 
