@@ -22,7 +22,8 @@ mcp = MCPServer(
     name="oncoresearchai",
     instructions="Competitive intelligence on melanoma drugs (BRAF/MEK inhibitors and checkpoint "
     "inhibitors): clinical trials, scientific abstracts and FDA labels. Use query_trials and "
-    "get_drug_profile for exact data, search_evidence for content, ask for a cited answer.",
+    "get_drug_profile for exact data, search_evidence for content, recent_updates for what "
+    "changed lately, ask for a cited answer.",
 )
 
 
@@ -81,6 +82,28 @@ def get_landscape() -> dict:
     """Competitive landscape: trials per drug and phase, active trials, trials per start year,
     top industry sponsors."""
     return queries.landscape()
+
+
+@mcp.tool()
+def recent_updates(
+    days: int = 7,
+    drug: str | None = None,
+    entity: str | None = None,
+    change_type: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """What changed in the data recently (the database refreshes daily): new trials, status or
+    phase changes, results posted, new articles, updated FDA labels, removed documents.
+    entity: trial | publication | label. change_type: new | status_change | phase_change |
+    results_posted | preprint_published | replaced | label_updated | removed.
+    Also returns when the data was last updated."""
+    return {
+        "last_update": queries.data_status()["last_update"],
+        "summary": queries.changes_summary(days, drug),
+        "changes": queries.recent_changes(
+            days, drug, entity, change_type, min(limit, 200)
+        ),
+    }
 
 
 @mcp.tool()

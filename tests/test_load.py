@@ -319,3 +319,61 @@ def test_incremental_history_ends_in_the_same_state_as_a_fresh_load(empty_db, tm
     make_run(fresh_root, "openfda", "20261202T000000Z", [label("L1")])
     load_all(root=fresh_root, engine=empty_db, rebuild=True)
     assert dump(empty_db) == incremental
+
+
+def test_updates_queries_filter_by_drug_and_link_sources(
+    empty_db, tmp_path, monkeypatch
+):
+    """Lo que muestran la pestaña "What's new", GET /updates y la herramienta MCP."""
+    from onco_research_ai.storage import queries
+
+    base(tmp_path)
+    load_all(root=tmp_path, engine=empty_db)
+    make_run(
+        tmp_path,
+        "clinicaltrials",
+        "20261202T000000Z",
+        [
+            study("NCT00000003", "Trial 3", status="COMPLETED"),  # pembrolizumab
+            study("NCT00000099", "Brand new trial", drug="Relatlimab"),
+        ],
+        mode="delta",
+    )
+    make_run(tmp_path, "openfda", "20261202T000000Z", [label("L1", version=2)])
+    load_all(root=tmp_path, engine=empty_db)
+    monkeypatch.setattr(queries, "get_engine", lambda: empty_db)
+
+    every = queries.recent_changes(days=7)
+    assert {(c["entity_id"], c["change_type"]) for c in every} == {
+        ("NCT00000003", "status_change"),
+        ("NCT00000099", "new"),
+        ("L1", "label_updated"),
+    }
+    by_id = {c["entity_id"]: c for c in every}
+    assert by_id["NCT00000099"]["url"] == "https://clinicaltrials.gov/study/NCT00000099"
+    assert by_id["NCT00000099"]["drugs"] == ["relatlimab"]
+    assert "dailymed" in by_id["L1"]["url"]
+
+    # marca o código del fármaco; el filtro mira los vínculos actuales del documento
+    keytruda = queries.recent_changes(days=7, drug="Keytruda")
+    assert [(c["entity_id"], c["old_value"], c["new_value"]) for c in keytruda] == [
+        ("NCT00000003", "RECRUITING", "COMPLETED")
+    ]
+    assert queries.recent_changes(days=7, entity="label")[0]["entity_id"] == "L1"
+    summary = {
+        (r["entity"], r["change_type"]): r["n"] for r in queries.changes_summary(7)
+    }
+    assert summary == {
+        ("trial", "status_change"): 1,
+        ("trial", "new"): 1,
+        ("label", "label_updated"): 1,
+    }
+
+    # sin ejecuciones del worker, la fecha de actualización sale de la última carga
+    status = queries.data_status()
+    assert status["last_run"] is None and status["last_update"]
+    assert {s["name"] for s in status["sources"]} == {
+        "ClinicalTrials.gov",
+        "Europe PMC",
+        "openFDA",
+    }

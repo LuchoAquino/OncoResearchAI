@@ -6,6 +6,7 @@ uv run streamlit run app/streamlit_app.py      (with the API running on port 800
 import html
 import os
 import re
+from datetime import UTC, date, datetime
 
 import altair as alt
 import httpx
@@ -143,6 +144,12 @@ a {{ color: {T["blue"]}; text-decoration-color: {T["blue"]}; text-underline-offs
   margin-top: 6px; }}
 .src .snip {{ font-size: .94rem; color: {T["muted"]}; margin-top: 8px; line-height: 1.55;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }}
+.src .delta {{ font-size: .92rem; color: {T["ink"]}; margin-top: 6px; }}
+.src .delta s {{ color: {T["muted"]}; }}
+.updated {{ display: inline-flex; align-items: center; gap: 8px; font-size: .95rem; color: {T["muted"]};
+  margin: .8rem 0 1rem; }}
+.updated i {{ width: 8px; height: 8px; border-radius: 50%; background: #1baf7a; }}
+.updated.stale i {{ background: {T["accent"]}; }}
 .steps {{ font-size: .92rem; color: {T["muted"]}; line-height: 1.7; margin-top: .4rem; }}
 .steps b {{ color: {T["blue"]}; font-weight: 600; }}
 .takeaways {{ border-left: 4px solid {T["blue"]}; background: {T["blue_soft"]}; border-radius: 0 10px 10px 0;
@@ -425,6 +432,29 @@ except Exception:  # noqa: BLE001
     st.stop()
 pg = health["postgres"]
 DRUGS = get("/drugs")
+try:
+    STATUS = get("/status")
+except Exception:  # noqa: BLE001
+    STATUS = {}
+
+
+def when(iso: str | None, with_time: bool = False) -> str:
+    """'2026-12-21T13:27:12+00:00' -> '21 Dec 2026' (o con hora UTC)."""
+    if not iso:
+        return "unknown"
+    d = datetime.fromisoformat(iso)
+    if not with_time or not isinstance(d, datetime) or len(iso) <= 10:
+        return f"{d.day} {d:%b %Y}"
+    return f"{d.day} {d.astimezone(UTC):%b %Y, %H:%M} UTC"
+
+
+def days_ago(iso: str | None) -> int | None:
+    if not iso:
+        return None
+    return (date.today() - datetime.fromisoformat(iso).date()).days
+
+
+LAST_UPDATE = STATUS.get("last_update")
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -465,7 +495,8 @@ with st.sidebar:
         f"""<div class="side-stats" style="margin-top:1rem">
 <b>{num(pg["trials"])}</b> clinical trials (ClinicalTrials.gov)<br>
 <b>{num(pg["publications"])}</b> scientific articles (Europe PMC)<br>
-<b>{pg["labels"]}</b> FDA labels</div>""",
+<b>{pg["labels"]}</b> FDA labels<br>
+Data updated <b>{when(LAST_UPDATE)}</b></div>""",
         unsafe_allow_html=True,
     )
     with st.expander(f"Tracked drugs ({len(DRUGS)})"):
@@ -483,9 +514,10 @@ with st.sidebar:
             "Questions about other drugs are answered only from what the texts say."
         )
 
-tab_ask, tab_land, tab_drug, tab_search = st.tabs(
+tab_ask, tab_new, tab_land, tab_drug, tab_search = st.tabs(
     [
         ":material/forum: Ask",
+        ":material/update: What's new",
         ":material/monitoring: Competitive landscape",
         ":material/medication: Drug profile",
         ":material/search: Search documents",
@@ -1002,6 +1034,159 @@ with tab_drug:
             )
         if not p["fda_labels"]:
             st.caption("No linked FDA label.")
+
+# ---------------------------------------------------------------- 2b. what's new (antes que la búsqueda: esta carga modelos y tarda)
+CHANGE_LABEL = {
+    "new": "New",
+    "status_change": "Status changed",
+    "phase_change": "Phase changed",
+    "results_posted": "Results posted",
+    "preprint_published": "Preprint published in a journal",
+    "replaced": "Replaced by a newer version",
+    "label_updated": "Label updated",
+    "removed": "No longer in the source",
+}
+CHANGE_CHIP = {"new": "ok", "results_posted": "ok", "removed": "warn"}
+SECTIONS = [
+    ("trial", "Clinical trials"),
+    ("publication", "Articles"),
+    ("label", "FDA labels"),
+]
+PER_SECTION = 30
+
+
+def plain_title(t: str | None) -> str:
+    """Los títulos de Europe PMC traen entidades y etiquetas (&lt;sup&gt;+&lt;/sup&gt;)."""
+    return re.sub(r"<[^>]+>", "", html.unescape(t or "")).strip() or "Untitled"
+
+
+def readable(value: str | None) -> str:
+    return ", ".join(CODES.get(v.strip(), v.strip()) for v in (value or "").split(","))
+
+
+def change_html(c: dict) -> str:
+    kind = c["change_type"]
+    delta = ""
+    if kind in ("status_change", "phase_change") and c["old_value"]:
+        delta = f"<s>{esc(readable(c['old_value']))}</s> → <b>{esc(readable(c['new_value']))}</b>"
+    elif kind == "label_updated" and c["new_value"]:
+        delta = f"Version {esc(c['old_value'])} → <b>{esc(c['new_value'])}</b>"
+    elif kind in ("preprint_published", "replaced") and c["old_value"]:
+        delta = f"Previous version: {esc(c['old_value'])}"
+    meta = " · ".join(
+        x
+        for x in (
+            c["entity_id"],
+            f"at the source {when(c['source_date'])}" if c.get("source_date") else None,
+            f"detected {when(c['detected_at'])}",
+        )
+        if x
+    )
+    drugs = c.get("drugs") or []
+    return (
+        f'<div class="src s-{esc(c["entity"])}"><div class="top">'
+        f'<span class="kind">{esc(SOURCE_KIND[c["entity"]])}</span>'
+        + chips([(CHANGE_CHIP.get(kind, "accent"), CHANGE_LABEL.get(kind, kind))])
+        + "</div>"
+        f'<a href="{esc(c["url"])}" target="_blank" rel="noopener">{esc(plain_title(c["title"]))}</a>'
+        + (f'<div class="delta">{delta}</div>' if delta else "")
+        + f'<div class="meta">{esc(meta)}</div>'
+        + (chips([("", d) for d in drugs]) if drugs else "")
+        + "</div>"
+    )
+
+
+with tab_new:
+    age = days_ago(LAST_UPDATE)
+    stale = age is None or age > 2
+    # fecha de los datos según cada fuente (ClinicalTrials.gov y openFDA la publican)
+    sources = " · ".join(
+        f"{s['name']} as of {when(meta)}"
+        for s in STATUS.get("sources", [])
+        if (
+            meta := (s.get("source_meta") or {}).get("dataTimestamp")
+            or (s.get("source_meta") or {}).get("last_updated")
+        )
+    )
+    st.markdown(
+        '<div class="hero"><div class="eyebrow">What\'s new</div>'
+        "<h1>What changed in the data</h1>"
+        "<p>Every day the app downloads what changed in ClinicalTrials.gov, Europe PMC and "
+        "openFDA. These are the changes that matter: new trials and articles, trials that "
+        "start or stop recruiting, change phase or post results, and updated FDA labels.</p>"
+        f'<div class="updated{" stale" if stale else ""}"><i></i>'
+        f"Data updated {esc(when(LAST_UPDATE, with_time=True))}"
+        + (f" · {esc(sources)}" if sources else "")
+        + "</div></div>",
+        unsafe_allow_html=True,
+    )
+    f = st.columns([1, 1, 2])
+    window = f[0].selectbox(
+        "Period",
+        [7, 30, 90, 365],
+        index=1,
+        key="new-days",
+        format_func=lambda d: f"Last {d} days" if d < 365 else "Last year",
+    )
+    new_drug = f[1].selectbox(
+        "Drug", ["All", *[d["name"] for d in DRUGS]], key="new-drug"
+    )
+    kinds = f[2].multiselect(
+        "Kind of change",
+        list(CHANGE_LABEL),
+        format_func=CHANGE_LABEL.get,
+        key="new-kinds",
+        placeholder="All kinds",
+    )
+    data = get(
+        "/updates",
+        days=window,
+        drug=None if new_drug == "All" else new_drug,
+        limit=1000,
+    )
+    counts = {(r["entity"], r["change_type"]): r["n"] for r in data["summary"]}
+
+    def total(entity: str, *types: str) -> int:
+        return sum(
+            n
+            for (e, t), n in counts.items()
+            if e == entity and (not types or t in types)
+        )
+
+    m = st.columns(4)
+    m[0].metric("New trials", total("trial", "new"))
+    m[1].metric(
+        "Trials that changed",
+        total("trial", "status_change", "phase_change", "results_posted"),
+    )
+    m[2].metric("New articles", total("publication", "new", "preprint_published"))
+    m[3].metric("FDA label changes", total("label"))
+
+    changes = [c for c in data["changes"] if not kinds or c["change_type"] in kinds]
+    if not changes:
+        st.info(
+            "Nothing changed in this period with these filters. Try a longer period or "
+            "another drug."
+        )
+    for entity, heading in SECTIONS:
+        rows = [c for c in changes if c["entity"] == entity]
+        if not rows:
+            continue
+        st.subheader(f"{heading} ({len(rows)})")
+        cols = st.columns(2, gap="medium")
+        for i, c in enumerate(rows[:PER_SECTION]):
+            cols[i % 2].markdown(change_html(c), unsafe_allow_html=True)
+        if len(rows) > PER_SECTION:
+            st.caption(
+                f"Showing the latest {PER_SECTION} of {len(rows)}. Pick a drug or a kind "
+                "of change to narrow the list."
+            )
+    st.caption(
+        "A change is detected when the daily download differs from the previous one. "
+        '"At the source" is when the source itself recorded the change. Drug tags show '
+        "the tracked drugs each document mentions."
+    )
+
 
 # ---------------------------------------------------------------- 4. search documents
 with tab_search:

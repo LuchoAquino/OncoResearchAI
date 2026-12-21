@@ -124,3 +124,41 @@ def trials(
 def landscape() -> dict:
     """Panorama competitivo: ensayos por fármaco y fase, activos, por año y patrocinadores."""
     return queries.landscape()
+
+
+@app.get("/status")
+def status() -> dict:
+    """Cuándo se actualizaron los datos, cómo fue la última actualización y qué hay cargado."""
+    return queries.data_status()
+
+
+Entity = Literal["trial", "publication", "label"]
+ChangeType = Literal[
+    "new",
+    "status_change",
+    "phase_change",
+    "results_posted",
+    "preprint_published",
+    "replaced",
+    "label_updated",
+    "removed",
+]
+
+
+@app.get("/updates")
+def updates(
+    days: int = Query(7, ge=1, le=365),
+    drug: str | None = None,
+    entity: Entity | None = None,
+    change_type: ChangeType | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+) -> dict:
+    """Novedades detectadas por la actualización diaria: ensayos nuevos, cambios de estado o de
+    fase, resultados publicados, artículos nuevos, fichas FDA actualizadas..."""
+    if drug and not queries.resolve_drug(drug):
+        raise HTTPException(404, f"Unknown drug: {drug}")
+    return {
+        "days": days,
+        "summary": queries.changes_summary(days, drug),
+        "changes": queries.recent_changes(days, drug, entity, change_type, limit),
+    }
