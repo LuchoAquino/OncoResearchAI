@@ -1,5 +1,5 @@
 # Atajos para todo el flujo. `make help` lista los comandos.
-.PHONY: requirements help up install migrate snapshot restore ingest load quality index index-medcpt pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
+.PHONY: telegram-chat-id cloud-seed cloud-check requirements help up install migrate snapshot restore ingest load quality index index-medcpt pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
 
 help:  ## Lista los comandos
 	@grep -E "^[a-z-]+:.*##" $(MAKEFILE_LIST) | awk -F ":.*## " '{printf "  make %-16s %s\n", $$1, $$2}'
@@ -38,6 +38,12 @@ mcp:  ## Servidor MCP por stdio (para Claude Desktop / Claude Code)
 	uv run python -m onco_research_ai.mcp_server.server
 ui:  ## Interfaz Streamlit en http://localhost:8501 (sin API; API_URL=http://localhost:8000 para usarla)
 	uv run streamlit run app/streamlit_app.py
+cloud-seed:  ## Sube Postgres y chunks_minilm a Neon y Qdrant Cloud (lee .env.cloud; ver docs/deploy.md)
+	uv run python scripts/cloud_seed.py $(if $(FORCE),--force)
+cloud-check:  ## Comprueba Neon, Qdrant Cloud y los avisos con .env.cloud (ALERTS=1 manda una prueba)
+	uv run python scripts/cloud_check.py $(if $(ALERTS),--alerts)
+telegram-chat-id:  ## Muestra tu TELEGRAM_CHAT_ID (pon antes TELEGRAM_BOT_TOKEN en .env.cloud y escribe al bot)
+	set -a && . ./.env.cloud && set +a && uv run python -m onco_research_ai.alerts chat-id
 requirements:  ## Regenera app/requirements.txt (Streamlit Cloud) desde uv.lock
 	uv run python scripts/streamlit_requirements.py
 test:  ## Tests

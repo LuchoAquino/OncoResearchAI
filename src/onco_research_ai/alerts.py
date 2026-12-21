@@ -50,3 +50,56 @@ def telegram(text: str) -> None:
             logger.warning("Telegram: respuesta %d", r.status_code)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Telegram: envío fallido (%s)", type(exc).__name__)
+
+
+def chat_ids() -> list[tuple[int, str]]:
+    """Chats que han escrito al bot (para saber tu TELEGRAM_CHAT_ID). Escríbele algo antes."""
+    r = httpx.get(
+        f"https://api.telegram.org/bot{settings.telegram_bot_token}/getUpdates",
+        timeout=10,
+    )
+    r.raise_for_status()
+    found = {}
+    for update in r.json().get("result", []):
+        chat = (update.get("message") or update.get("my_chat_member") or {}).get(
+            "chat", {}
+        )
+        if chat.get("id"):
+            found[chat["id"]] = chat.get("username") or chat.get("title") or ""
+    return list(found.items())
+
+
+if __name__ == "__main__":
+    import sys
+
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "test"
+    if cmd == "chat-id":
+        if not settings.telegram_bot_token:
+            sys.exit("Falta TELEGRAM_BOT_TOKEN")
+        ids = chat_ids()
+        if not ids:
+            sys.exit(
+                "Ningún chat todavía: abre tu bot en Telegram, pulsa Start y repite."
+            )
+        for chat_id, name in ids:
+            print(f"TELEGRAM_CHAT_ID={chat_id}   ({name})")
+    elif cmd == "test":
+        print(
+            "healthchecks.io:",
+            "configurado" if settings.hc_ping_url else "sin HC_PING_URL",
+        )
+        print(
+            "Telegram:",
+            "configurado"
+            if settings.telegram_bot_token and settings.telegram_chat_id
+            else "sin TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID",
+        )
+        if not (settings.hc_ping_url or settings.telegram_chat_id):
+            sys.exit(
+                "Nada que probar: configura los avisos (ver docs/deploy.md, paso 5)."
+            )
+        telegram("🧪 OncoResearchAI: mensaje de prueba de los avisos.")
+        ping("", "prueba manual de avisos")
+        print("Enviado a lo configurado. Mira Telegram y el check en healthchecks.io.")
+    else:
+        sys.exit("uso: python -m onco_research_ai.alerts [test|chat-id]")
