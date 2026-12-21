@@ -43,7 +43,7 @@ cloud-seed:  ## Sube Postgres y chunks_minilm a Neon y Qdrant Cloud (lee .env.cl
 cloud-check:  ## Comprueba Neon, Qdrant Cloud y los avisos con .env.cloud (ALERTS=1 manda una prueba)
 	uv run python scripts/cloud_check.py $(if $(ALERTS),--alerts)
 telegram-chat-id:  ## Muestra tu TELEGRAM_CHAT_ID (pon antes TELEGRAM_BOT_TOKEN en .env.cloud y escribe al bot)
-	set -a && . ./.env.cloud && set +a && uv run python -m onco_research_ai.alerts chat-id
+	uv run python scripts/cloud_check.py --chat-id
 requirements:  ## Regenera app/requirements.txt (Streamlit Cloud) desde uv.lock
 	uv run python scripts/streamlit_requirements.py
 test:  ## Tests

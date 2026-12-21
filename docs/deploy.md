@@ -60,7 +60,9 @@ Irás rellenando `.env.cloud` en los pasos siguientes.
      (`neondb`), porque la cadena de conexión ya la indica.
 3. Pulsa *Connect* y **desactiva "Connection pooling"**. Copia la cadena: su host **no** debe
    contener `-pooler`, porque el candado del worker necesita una conexión directa.
-4. Pégala en `.env.cloud` como `DATABASE_URL=...`. Termina en `?sslmode=require`.
+4. Pégala en `.env.cloud` como `DATABASE_URL=...`. Termina en `?sslmode=require`, a veces
+   seguido de `&channel_binding=require`: déjalo tal cual. No cargues `.env.cloud` con `source`,
+   porque la shell corta la línea en el `&`. Los comandos `make cloud-*` lo leen bien.
 
 ## 3. Qdrant Cloud (buscador)
 

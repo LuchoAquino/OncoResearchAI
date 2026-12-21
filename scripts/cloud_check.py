@@ -2,6 +2,7 @@
 
     uv run python scripts/cloud_check.py             (make cloud-check)
     uv run python scripts/cloud_check.py --alerts    (además, manda un aviso de prueba)
+    uv run python scripts/cloud_check.py --chat-id   (make telegram-chat-id)
 
 Usa las credenciales de `.env.cloud` en vez de las locales: comprueba exactamente lo que verán
 el worker de GitHub Actions y la app de Streamlit Cloud. No escribe nada (salvo --alerts).
@@ -23,9 +24,25 @@ OK, BAD = "✓", "✗"
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--alerts", action="store_true", help="manda un aviso de prueba")
+    ap.add_argument(
+        "--chat-id", action="store_true", help="muestra tu TELEGRAM_CHAT_ID"
+    )
     args = ap.parse_args()
     # Antes de importar el proyecto: así sus settings apuntan a la nube.
     os.environ.update(read_env(ROOT / ".env.cloud"))
+    if args.chat_id:
+        from onco_research_ai.alerts import chat_ids
+
+        if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+            sys.exit("Falta TELEGRAM_BOT_TOKEN en .env.cloud")
+        ids = chat_ids()
+        if not ids:
+            sys.exit(
+                "Ningún chat todavía: abre tu bot en Telegram, pulsa Start y repite."
+            )
+        for chat_id, name in ids:
+            print(f"TELEGRAM_CHAT_ID={chat_id}   ({name})")
+        return
 
     from alembic.script import ScriptDirectory
     from sqlalchemy import text
@@ -70,9 +87,9 @@ def main() -> None:
             hits[0][2].get("title", "")[:60] if hits else "",
         )
 
-    print("LLM")
-    check("GROQ_API_KEY", bool(settings.groq_api_key))
-    check("GEMINI_API_KEY (respaldo)", bool(settings.gemini_api_key))
+    print("LLM (sus claves van en los Secrets de Streamlit; aquí son opcionales)")
+    check("GROQ_API_KEY", bool(settings.groq_api_key), optional=True)
+    check("GEMINI_API_KEY (respaldo)", bool(settings.gemini_api_key), optional=True)
 
     print("Avisos")
     check("HC_PING_URL", bool(settings.hc_ping_url), optional=not args.alerts)

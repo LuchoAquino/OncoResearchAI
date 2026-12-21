@@ -41,6 +41,7 @@ BATCH = 256
 
 
 def read_env(path: Path) -> dict[str, str]:
+    """Lee .env.cloud sin pasar por la shell: la cadena de Neon lleva '&' y `source` la rompe."""
     if not path.exists():
         sys.exit(f"Falta {path.name}: cópialo de {path.name}.example y rellénalo.")
     out = {}
@@ -48,7 +49,8 @@ def read_env(path: Path) -> dict[str, str]:
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip("'\"")
+            if v := v.strip().strip("'\""):  # vacía = no configurada aquí
+                out[k.strip()] = v
     missing = [
         k for k in ("DATABASE_URL", "QDRANT_URL", "QDRANT_API_KEY") if not out.get(k)
     ]
