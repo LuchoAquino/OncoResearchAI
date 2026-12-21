@@ -2,7 +2,6 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-21
-- **Plan phases:** 1 and 2 of [the daily updates plan](../plans/2026-12-daily-updates-and-deploy.md)
 
 ## Context
 

@@ -2,7 +2,6 @@
 
 - **Status:** accepted (deployment itself still pending: plan phase 7)
 - **Date:** 2026-12-21
-- **Plan phases:** 4, and the revision in section 4 of [the plan](../plans/2026-12-daily-updates-and-deploy.md)
 
 ## Context
 

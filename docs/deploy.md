@@ -1,198 +1,98 @@
-# Despliegue gratuito, paso a paso
+# Deployment and operations
 
-Esta guía publica OncoResearchAI en internet con coste cero:
-
-- la app se abre en `https://<tu-nombre>.streamlit.app`;
-- los datos se actualizan solos cada día.
-
-Por qué estos servicios: [ADR 0004](decisions/0004-free-hosting-and-daily-worker.md) y
+How the free public version runs, how to deploy your own copy, and how to check it is healthy.
+Live app: <https://oncoresearchai.streamlit.app>. Why these services:
+[ADR 0004](decisions/0004-free-hosting-and-daily-worker.md) and
 [ADR 0005](decisions/0005-one-process-app-with-quota-protection.md).
 
-| Pieza | Servicio | Qué guarda o hace |
+| Piece | Service (free tier) | Role |
 |---|---|---|
-| Base de datos | [Neon](https://neon.com) | Ensayos, artículos, fichas FDA, novedades, límites y caché |
-| Buscador | [Qdrant Cloud](https://cloud.qdrant.io) | 25 297 fragmentos con sus vectores y el índice BM25 |
-| Actualización diaria | GitHub Actions | `.github/workflows/daily-update.yml`, a las 05:23 UTC |
-| App | [Streamlit Community Cloud](https://share.streamlit.io) | Interfaz y agente en un solo proceso |
-| Avisos | [healthchecks.io](https://healthchecks.io) y un bot de Telegram | Si falla o no se ejecuta, te enteras |
+| Database | [Neon](https://neon.com) | Trials, articles, FDA labels, changes, run log, question limits, answer cache |
+| Search index | [Qdrant Cloud](https://cloud.qdrant.io) | `chunks_minilm`: vectors and the BM25 text index |
+| Daily update | GitHub Actions | [`daily-update.yml`](../.github/workflows/daily-update.yml), 05:23 UTC |
+| App | [Streamlit Community Cloud](https://share.streamlit.io) | Interface and agent in one process |
+| Alerts | [healthchecks.io](https://healthchecks.io) and a Telegram bot | Failed or missing runs, daily summary |
 
-**Tiempo:** unos 45 minutos la primera vez. Ningún servicio pide tarjeta.
+Secrets never go into git. They live in `.env.cloud` on your machine (ignored by git), in
+GitHub *Secrets* and in Streamlit *Secrets*.
 
-> **Los secretos nunca van al chat ni a git.** Van en tres sitios:
-> - `.env.cloud` en tu PC (git lo ignora);
-> - los *Secrets* de GitHub;
-> - los *Secrets* de Streamlit.
+## Deploy your own copy
 
----
+About 45 minutes. No service asks for a card.
 
-## 0. Prepara tu PC
+1. **Local data.** Follow "How to run it" in the [README](../README.md) so your machine has the
+   data and the indexes. Then run `cp .env.cloud.example .env.cloud`; you fill it in as you go.
+2. **GitHub.** The repository must be **public**, because Actions minutes are unlimited only for
+   public repos. Scheduled jobs run only on the default branch (`main`).
+3. **Neon.**
+   - Create a project in an EU region with Postgres 16 or newer.
+   - In *Connect*, turn **Connection pooling off**: the host must not contain `-pooler`, because
+     the worker's lock needs a direct connection.
+   - Put the connection string in `DATABASE_URL`. Keep it as Neon gives it, including
+     `&channel_binding=require`.
+   - Do not `source` `.env.cloud` from a shell: the `&` breaks the line. The `make cloud-*`
+     commands read the file safely.
+4. **Qdrant Cloud.**
+   - Create a free cluster, version 1.20 or newer (needed for BM25).
+   - Copy the endpoint (ending in `:6333`) into `QDRANT_URL`.
+   - Create an API key and put it in `QDRANT_API_KEY`.
+5. **Copy the data**, once:
+   - `make cloud-seed` copies Postgres and the 25k search points. It leaves any part that already
+     has data untouched; `FORCE=1` replaces it.
+   - `make cloud-check` verifies everything.
+6. **Telegram.**
+   - Create a bot with @BotFather and put its token in `TELEGRAM_BOT_TOKEN`.
+   - Open the bot in Telegram and press *Start*.
+   - Run `make telegram-chat-id` and put the result in `TELEGRAM_CHAT_ID`.
+7. **healthchecks.io.**
+   - Create a check with schedule *Cron* `23 5 * * *`, time zone UTC and a 3-hour grace time.
+   - Put its ping URL in `HC_PING_URL`.
+   - Add a Telegram or email integration so a run that never starts still reaches you.
+   - Test the alerts with `make cloud-check ALERTS=1`.
+8. **GitHub Secrets** (*Settings → Secrets and variables → Actions*):
+   - add `DATABASE_URL`, `QDRANT_URL`, `QDRANT_API_KEY`, `HC_PING_URL`, `TELEGRAM_BOT_TOKEN` and
+     `TELEGRAM_CHAT_ID`;
+   - start a first run by hand: *Actions → Actualización diaria → Run workflow*.
+9. **Streamlit Community Cloud.**
+   - Create an app from the repo with branch `main` and main file `app/streamlit_app.py`.
+   - In *Advanced settings*, choose **Python 3.12**.
+   - Fill the secrets from [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example):
+     Neon and Qdrant values, Groq and Gemini keys, and a random `RATE_LIMIT_SALT`
+     (`python3 -c "import secrets; print(secrets.token_hex(32))"`).
+   - The app installs from `app/requirements.txt`. Run `make requirements` after changing
+     dependencies; CI fails if you forget.
 
-```bash
-make up
-```
+## Check that everything works
 
-```bash
-cp .env.cloud.example .env.cloud
-```
+**Once, after deploying**
 
-Irás rellenando `.env.cloud` en los pasos siguientes.
+- [ ] `make cloud-check` ends with "Todo listo" (all checks passed).
+- [ ] The manual run of *Actualización diaria* is green, and a summary arrived on Telegram.
+- [ ] The app shows "Data updated" with today's date and offers only Groq and Gemini.
+- [ ] The app shows "10 of 10 questions left today".
+- [ ] An example question is answered with citations. Asking it again shows "answered before"
+      and does not use up a question.
+- [ ] The *What's new* tab lists changes.
 
-## 1. GitHub: rama en `main` y repositorio público
+**Every day, automatically.** The deployment is done when the following has held for three days
+in a row:
 
-1. **Subir la rama.** La rama `feat/daily-updates-deploy` tiene todo el trabajo. GitHub solo
-   ejecuta las tareas programadas en la rama principal, así que tiene que acabar en `main`:
-   - súbela (`git push -u origin feat/daily-updates-deploy`);
-   - abre un pull request en GitHub y fusiónalo.
-2. **Repositorio público.** GitHub Actions es gratis sin límite de minutos solo en repos
-   públicos. Ve a *Settings → General → Danger Zone → Change visibility → Public*.
-   - El historial se revisó el 2026-12-21: no contiene `.env`, claves ni archivos grandes.
-   - Lo único personal que queda a la vista es el nombre y el email de autor de los commits.
-3. **Comprobar la CI.** Abre la pestaña *Actions* y comprueba que el workflow **CI** sale verde.
+- [ ] the scheduled run in *Actions* is green;
+- [ ] its summary arrived on Telegram;
+- [ ] the healthchecks.io check is green;
+- [ ] the "Data updated" date in the app moves forward.
 
-## 2. Neon (Postgres)
+On a normal day, nothing needs doing. Silence from Telegram plus a red check on healthchecks.io
+means something is wrong: see the table below.
 
-1. Entra en <https://console.neon.tech> con tu cuenta de GitHub.
-2. *Create project*:
-   - nombre `oncoresearchai`;
-   - Postgres **16** (o 17);
-   - región **AWS Europe Central 1 (Frankfurt)**;
-   - nombre de la base: `onco_research`. Si el formulario no lo pide, sirve la que crea Neon
-     (`neondb`), porque la cadena de conexión ya la indica.
-3. Pulsa *Connect* y **desactiva "Connection pooling"**. Copia la cadena: su host **no** debe
-   contener `-pooler`, porque el candado del worker necesita una conexión directa.
-4. Pégala en `.env.cloud` como `DATABASE_URL=...`. Termina en `?sslmode=require`, a veces
-   seguido de `&channel_binding=require`: déjalo tal cual. No cargues `.env.cloud` con `source`,
-   porque la shell corta la línea en el `&`. Los comandos `make cloud-*` lo leen bien.
+## Troubleshooting
 
-## 3. Qdrant Cloud (buscador)
-
-1. Entra en <https://cloud.qdrant.io> y crea un **Free cluster**:
-   - región en Europa;
-   - versión: la más reciente. Tiene que ser **1.20 o superior**, porque el BM25 la necesita.
-2. Cuando esté *Healthy*, copia el *Endpoint* (termina en `:6333`) en `QDRANT_URL`.
-3. Crea una *API key* (*Data Access Control*) y pégala en `QDRANT_API_KEY`.
-
-## 4. Subir los datos
-
-Esto se hace una sola vez. Copia lo calculado en tu PC con la GPU, así el servidor no tiene que
-recalcularlo:
-
-```bash
-make cloud-seed
-```
-
-```bash
-make cloud-check
-```
-
-**`make cloud-seed`:**
-- Copia Postgres a Neon y comprueba que los recuentos coinciden.
-- Copia los 25 297 puntos de `chunks_minilm` a Qdrant Cloud, en unos 15-60 s.
-- Si una parte ya tiene datos, no la toca. `FORCE=1` la sustituye.
-
-**`make cloud-check`:**
-- Revisa la conexión directa, el esquema, los datos, la colección, el índice BM25 y una búsqueda.
-- Todo lo que no sea "Avisos" debe salir con ✓.
-
-## 5. Avisos
-
-**Telegram**
-
-1. En Telegram, habla con **@BotFather**:
-   - envía `/newbot` y elige un nombre;
-   - copia el *token* en `TELEGRAM_BOT_TOKEN`.
-2. Abre tu bot nuevo y pulsa **Start**, para que pueda escribirte.
-3. Averigua tu `chat_id` y cópialo en `TELEGRAM_CHAT_ID`:
-
-   ```bash
-   make telegram-chat-id
-   ```
-
-**healthchecks.io**
-
-1. Crea una cuenta y un check llamado `OncoResearchAI daily`.
-2. Configúralo:
-   - *Schedule*: **Cron** `23 5 * * *`, zona horaria **UTC**;
-   - *Grace time*: **3 horas**.
-3. Copia su *ping URL* (`https://hc-ping.com/…`) en `HC_PING_URL`.
-4. En *Integrations*, añade **Telegram** o tu email. Así healthchecks.io avisa también si un día
-   el worker ni arranca, por ejemplo si GitHub desactiva el cron tras 60 días sin commits.
-
-**Prueba**
-
-```bash
-make cloud-check ALERTS=1
-```
-
-Debe llegarte un mensaje de prueba a Telegram y el check debe ponerse en verde.
-
-## 6. Secrets de GitHub y primera actualización
-
-1. En GitHub, ve a *Settings → Secrets and variables → Actions → New repository secret*. Crea
-   uno por línea de `.env.cloud`, con el mismo nombre y el mismo valor:
-   - `DATABASE_URL`;
-   - `QDRANT_URL`;
-   - `QDRANT_API_KEY`;
-   - `HC_PING_URL`;
-   - `TELEGRAM_BOT_TOKEN`;
-   - `TELEGRAM_CHAT_ID`.
-2. Ve a *Actions → Actualización diaria → Run workflow*, con modo `auto`.
-3. Debe acabar en verde en unos 3-5 minutos:
-   - la primera vez instala dependencias y descarga el modelo;
-   - después tarda menos, gracias a la caché.
-4. Te llega a Telegram un resumen como este:
-
-   ```
-   ✅ OncoResearchAI · actualización 22/12/2026: OK (…)
-   Descargas: clinicaltrials delta … · europepmc delta … · openfda full …
-   ```
-
-## 7. Streamlit Community Cloud (la app)
-
-1. Entra en <https://share.streamlit.io> con GitHub y pulsa *Create app → Deploy a public app from
-   GitHub*.
-2. Rellena:
-   - repositorio: `LuchoAquino/OncoResearchAI`;
-   - rama: `main`;
-   - archivo principal: `app/streamlit_app.py`;
-   - *App URL*: el nombre que quieras, por ejemplo `oncoresearchai`.
-3. Abre *Advanced settings*:
-   - **Python version:** **3.12**. `app/requirements.txt` instala torch para 3.12.
-   - **Secrets:** copia [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example)
-     y rellénalo:
-     - los valores de Neon y Qdrant;
-     - tus claves de Groq y Gemini;
-     - un `RATE_LIMIT_SALT` aleatorio, que puedes generar así:
-
-       ```bash
-       python3 -c "import secrets; print(secrets.token_hex(32))"
-       ```
-4. Pulsa *Deploy*. La primera vez tarda unos minutos, porque instala torch y carga los modelos.
-5. Comprueba:
-   - [ ] La barra lateral dice "Data updated" con la fecha de la última actualización.
-   - [ ] Solo aparecen Groq y Gemini, sin "Local".
-   - [ ] Bajo la caja de preguntas pone "10 of 10 questions left today".
-   - [ ] Una pregunta de ejemplo se responde con citas, y al repetirla sale "answered before".
-   - [ ] La pestaña *What's new* muestra cambios.
-6. En *Manage app → Logs*, mira la memoria. Si se reinicia por pasar de su límite, ve a
-   [Problemas](#problemas).
-
-## 8. Terminado cuando…
-
-- [ ] **Tres días seguidos** de "Actualización diaria" en verde y su mensaje en Telegram.
-- [ ] La fecha "Data updated" de la app avanza cada día.
-- [ ] El README enlaza la URL pública. Eso es la fase 8.
-
----
-
-## Problemas
-
-| Síntoma | Causa probable | Qué hacer |
+| Symptom | Likely cause | What to do |
 |---|---|---|
-| La app tarda ~1 min en abrir | Se durmió tras 12 h sin visitas | Es normal en el plan gratuito |
-| La app se reinicia sola o dice "over its resource limits" | Memoria. Con los modelos cargados usa ~1,3 GB y Streamlit garantiza ~1 GB | Plan B: modelos en ONNX (~0,6 GB). Avísame |
-| `make cloud-check` falla en "conexión directa" | Copiaste la cadena con `-pooler` | En Neon *Connect*, desactiva *Connection pooling* |
-| El worker falla con `LoadError: Puerta de calidad` | La descarga trajo datos peores que los cargados | No se guardó nada y la app sigue con los datos de ayer. Mira el log del run |
-| Ningún aviso de un día | GitHub desactivó el cron (60 días sin commits) o el runner no arrancó | healthchecks.io te avisa. Reactívalo en *Actions → Actualización diaria → Enable* |
-| "No questions left today" para todos | Se alcanzó el tope diario de la app (60) | Se reinicia a las 00:00 UTC. Se sube con `ASK_LIMIT_GLOBAL` en los secrets |
-| Qdrant Cloud "suspended" | Una semana sin uso | No debería pasar, porque el worker lo usa a diario. Reactívalo desde la consola |
+| The app takes about a minute to open | It slept after 12 hours without visits | Normal on the free tier |
+| The app restarts or says "over its resource limits" | Memory: about 1.3 GB with the models loaded | Reboot it from *Manage app*; if it repeats, move the models to ONNX |
+| A run fails with `LoadError` (quality gate) | The download looked worse than the data already loaded | Nothing was saved and the app keeps yesterday's data. Read the run log; the next run usually recovers |
+| No summary and the check is red, but no failed run | GitHub disabled the schedule after 60 days without commits | *Actions → Actualización diaria → Enable workflow* |
+| "No questions left today" for everyone | The app-wide daily limit (60) was reached | It resets at 00:00 UTC; raise `ASK_LIMIT_GLOBAL` in the secrets |
+| `make cloud-check` fails on "direct connection" | The connection string has `-pooler` | Copy it again from Neon with pooling off |
+| Qdrant Cloud cluster suspended | A week without use | Should not happen while the daily job runs; resume it from the console |

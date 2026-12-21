@@ -2,7 +2,6 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-21
-- **Plan phase:** 3 of [the daily updates plan](../plans/2026-12-daily-updates-and-deploy.md)
 
 ## Context
 
@@ -46,7 +45,7 @@ The raw numbers per question type are in `eval/reports/bm25_options_2026-12-21.j
 \* These times include the GPU being shared with an indexing job during the measurement. BM25 by
 itself went from 0.15 s to 0.01 s per query.
 
-**Decision rule** (set in the plan before measuring): pick the simplest option whose overall
+**Decision rule** (set before measuring): pick the simplest option whose overall
 R@5 drops by no more than 0.02 and whose code-name R@5 drops by no more than 0.05. Option A
 improves both, and it is also the simplest:
 

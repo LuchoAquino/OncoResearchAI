@@ -27,6 +27,7 @@ Back to the [README](../README.md).
 | 8 | REST API and MCP server | ✔ |
 | 9 | Streamlit interface | ✔ |
 | 10 | Answer evaluation + congress PDFs | ✔ |
+| 11 | Daily automatic updates and public deployment | ✔ [below](#phase-11--daily-updates-and-public-deployment) |
 
 ## Project structure
 
@@ -34,7 +35,7 @@ Back to the [README](../README.md).
 src/onco_research_ai/
   ingestion/    download from each source (one connector per API) and congress PDFs
   processing/   cleaning, validation, drug dictionary, chunking and AI extractor
-  storage/      Postgres tables, data loading, fixed queries and Qdrant access
+  storage/      Postgres tables and migrations (Alembic), data loading, fixed queries and Qdrant access
   quality/      data quality checks
   retrieval/    embeddings, indexing, BM25, hybrid search and reranker
   llm/          single LLM client (LiteLLM: Groq, Gemini or local Ollama, with fallback and retries)
@@ -42,8 +43,14 @@ src/onco_research_ai/
   api/          REST API (FastAPI)
   mcp_server/   MCP server
   evaluation/   evaluation set and search and answer evaluations
-app/            Streamlit interface
+  service.py    shared logic of the API and the app: questions, daily limits and answer cache
+  pipeline.py   daily update: download, load, index, run log and alerts
+  alerts.py     healthchecks.io pings and Telegram messages
+app/            Streamlit interface (calls service.py directly, or the REST API with API_URL)
+scripts/        cloud seeding and checks, snapshots, requirements export, source smoke tests
+.github/        CI and the daily update job (GitHub Actions)
 docs/decisions/ why each tool or source was chosen
+docs/deploy.md  how to deploy the free public version
 eval/           evaluation set and generated reports (eval/reports/)
 tests/          automated tests (pytest)
 data/           downloaded data and indexes (not committed to git)
@@ -379,6 +386,9 @@ Three real failures that motivated these defenses:
 | `GET /trials` | Trials filtered by drug, mechanism, phase, status, sponsor |
 | `GET /drugs`, `GET /drugs/{name}` | Drug profile (accepts a brand or code: `/drugs/Keytruda`) |
 | `GET /landscape` | Competitive landscape: trials by drug, phase, year and sponsor |
+| `GET /status` | Date of the last update and data date of each source |
+| `GET /updates` | Recent changes, filtered by days, drug and kind of change |
+| `GET /quota` | Questions left today for the caller (public mode) |
 
 The fixed queries use parameters (`:drug`) instead of pasting text into the SQL, to prevent SQL
 injection.
@@ -404,6 +414,8 @@ what to expect.
   visible labels and a table view.
 - **Drug profile:** phases, statuses, sponsors, most cited papers and FDA labels.
 - **Search documents:** hybrid search with filters, without writing an answer.
+- **What's new:** the changes found by the daily updates (phase 11), with counters and filters by
+  period, drug and kind of change. The sidebar shows the date of the last update.
 
 Visual identity: the system starts from the `design-taste-frontend` design skill
 ([Taste Skill](https://github.com/Leonxlnx/taste-skill)): navy ink, Host Grotesk for reading and
@@ -497,14 +509,41 @@ mean time per answer is higher than in normal use.
 indexed with its page number, congress, year and detected drugs, so the citation can say "ESMO
 2025, p. 3". Tested end to end with a sample PDF; the folder is empty until real PDFs are added.
 
+## Phase 11 — Daily updates and public deployment
+
+**Goal:** keep the data current without manual work and put the app online for free.
+
+- **Incremental download:** each source downloads only what changed since its last applied
+  download (watermark), with two days of overlap; a full download once a week catches
+  deletions. Details: [ADR 0002](decisions/0002-incremental-ingestion-and-change-detection.md).
+- **Upsert with change detection:** documents are updated in place, and the `changes` table
+  records what matters (new trial, status or phase change, results posted, new article, label
+  updated). A full download that brings less than 90% of the current documents is rejected.
+- **Incremental indexing:** only changed documents are re-embedded; BM25 lives inside Qdrant,
+  so there is no index file to rebuild. Details:
+  [ADR 0003](decisions/0003-bm25-in-qdrant-and-incremental-indexing.md).
+- **Daily worker:** `python -m onco_research_ai.pipeline` runs download → load → index under a
+  database lock, records each run in `pipeline_runs`, pings healthchecks.io and sends a summary
+  to Telegram. GitHub Actions runs it every day. Details:
+  [ADR 0004](decisions/0004-free-hosting-and-daily-worker.md).
+- **Public app:** Streamlit Community Cloud, Neon and Qdrant Cloud, all on free tiers. In public
+  mode (`PUBLIC_MODE`) only cloud LLMs are offered, each visitor has a daily question limit
+  (visitors are identified by a salted hash of their IP, never the IP itself), and answers are
+  cached per data version. Details:
+  [ADR 0005](decisions/0005-one-process-app-with-quota-protection.md). Step-by-step guide:
+  [deploy.md](deploy.md).
+
 ## Limitations and next steps
 
 - **Measure the AI extractor** (phase 2) against 30-50 hand-annotated abstracts.
 - **Review the synthetic evaluation set** and add real analyst questions.
 - **The faithfulness judge is the same model that answers**, so it tends to be lenient; ideally
   use a different judge and a human-reviewed sample.
-- **Groq free quota:** 8,000 tokens per minute. With several simultaneous users a paid plan or
-  a local model would be needed.
+- **Groq free quota:** about 100 requests a day for gpt-oss-120b (a question uses ~3), which is
+  why the public app limits questions; Gemini answers when Groq runs out. More users would need
+  a paid plan.
+- **Free hosting:** the app sleeps after 12 hours without visits (the first visit then takes about
+  a minute), and memory is close to Streamlit Cloud's limit because the models run in-process.
 - `trial_drugs` includes drugs used as a **comparator**, not only the experimental one.
 - ChEMBL (more synonyms and drugs) and bge-m3 (third embedding model) remain optional.
 

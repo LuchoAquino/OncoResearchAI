@@ -1,4 +1,4 @@
-# Actualización diaria de los datos (docs/plans/2026-12-daily-updates-and-deploy.md, sección 4).
+# Actualización diaria de los datos (docs/deploy.md, ADR 0004).
 # Descarga -> carga en Neon (Postgres) -> indexado en Qdrant Cloud -> avisos.
 # Secretos (Settings > Secrets and variables > Actions): DATABASE_URL (conexión DIRECTA de Neon,
 # no la "-pooler"), QDRANT_URL, QDRANT_API_KEY y, opcionales, HC_PING_URL, TELEGRAM_BOT_TOKEN,

@@ -3,6 +3,9 @@
 **A research assistant for melanoma drugs: ask a question in plain language and get an answer
 built from scientific literature, clinical trials and FDA labels, with every claim cited.**
 
+**Try it: [oncoresearchai.streamlit.app](https://oncoresearchai.streamlit.app)** · the data
+updates itself every day.
+
 Evidence about melanoma treatments is spread across many public sources: papers in PubMed and
 Europe PMC, trial records in ClinicalTrials.gov, official drug labels, congress abstracts. Each
 source has its own format, and the same drug appears under several names (a single drug can be
@@ -29,8 +32,9 @@ file (`ingestion/landscape.py`), so it can be changed to other conditions or dru
 data also powers a competitive-landscape view (who is running which trials) for pharma
 analysts.
 
-> Status: **working end to end** (see the [roadmap](docs/DOCUMENTATION.md#roadmap)). Pending items that need human review: measuring
-> the AI extractor against a hand-annotated sample and reviewing the evaluation set.
+> Status: **deployed and updating daily** (see the [roadmap](docs/DOCUMENTATION.md#roadmap)).
+> Pending items that need human review: measuring the AI extractor against a hand-annotated
+> sample and reviewing the evaluation set.
 
 ## How it works
 
@@ -52,6 +56,24 @@ analysts.
 - **The agent (LangGraph)** decides what to use, answers only from what it found, and checks
   that every citation exists and every number appears in the sources; if not, it rewrites the
   answer.
+
+## Daily updates and the public app
+
+Every day at 05:23 UTC a GitHub Actions job downloads only what changed in ClinicalTrials.gov,
+Europe PMC and openFDA (a full download once a week), updates the database, records what
+changed, re-indexes only the changed documents, and sends a summary to Telegram. If a run fails
+or does not start, an alert arrives through healthchecks.io. A bad download never replaces good
+data: the load runs in one transaction behind a quality gate.
+
+The **What's new** tab shows those changes: new trials and articles, trials that start or stop
+recruiting, change phase or post results, and updated FDA labels.
+
+The public app runs for free on Streamlit Community Cloud, with the data in Neon (Postgres) and
+Qdrant Cloud. To protect the free LLM quota, each visitor gets 10 questions a day (60 for the
+whole app), and a repeated question is answered from a cache at no cost. How to deploy your own
+copy: [`docs/deploy.md`](docs/deploy.md). Why these services:
+[ADR 0004](docs/decisions/0004-free-hosting-and-daily-worker.md) and
+[ADR 0005](docs/decisions/0005-one-process-app-with-quota-protection.md).
 
 ## Screenshots
 
@@ -85,11 +107,13 @@ year and the companies running the most trials.
 
 | Source | What it provides | Records |
 |---|---|---|
-| [ClinicalTrials.gov](https://clinicaltrials.gov) | Clinical trials: phase, status, sponsor, treatments | 3,782 |
-| [Europe PMC](https://europepmc.org) | Scientific papers: title, abstract, journal, year | 3,838 (after removing duplicates) |
+| [ClinicalTrials.gov](https://clinicaltrials.gov) | Clinical trials: phase, status, sponsor, treatments | 3,798 |
+| [Europe PMC](https://europepmc.org) | Scientific papers: title, abstract, journal, year | 3,891 (after removing duplicates) |
 | [openFDA](https://open.fda.gov) | Official drug labels of approved drugs | 48 |
 | [ChEMBL](https://www.ebi.ac.uk/chembl/) | Alternative names for each drug | Optional (unstable server) |
 | Congress PDFs | Results not yet published, added by hand | Ready to use (`data/manual_pdfs/`) |
+
+Record counts as of 21 Dec 2026; they grow with the daily updates.
 
 Scope: melanoma and 10 drugs (encorafenib, binimetinib, dabrafenib, trametinib, vemurafenib,
 cobimetinib, pembrolizumab, nivolumab, ipilimumab, relatlimab). Why these sources and not
@@ -103,16 +127,19 @@ not required) and a free Groq key ([console.groq.com](https://console.groq.com))
 ```bash
 cp .env.example .env     # fill in the Postgres password and GROQ_API_KEY (and GEMINI_API_KEY, optional)
 make install             # dependencies
-make pipeline            # Docker + download + load into Postgres + quality + indexes (~15 min)
-make api                 # terminal 1: API at http://localhost:8000/docs
-make ui                  # terminal 2: interface at http://localhost:8501
+make up                  # Postgres and Qdrant in Docker
+make migrate             # database tables
+make pipeline            # download + load + index (~15 min the first time; then only changes)
+make ui                  # interface at http://localhost:8501
 ```
 
-`make help` lists all the commands (evaluations, PDFs, MCP, tests...). The first question is
-slower because it downloads and loads the Hugging Face models.
+`make pipeline` is the same job that runs every day in the cloud: run it again to bring your
+copy up to date. `make help` lists all the commands (quality report, evaluations, PDFs, REST
+API, MCP, tests...). The first question is slower because it downloads and loads the Hugging
+Face models.
 
-**Using it from Claude (MCP).** The MCP server exposes 5 tools (`search_evidence`,
-`query_trials`, `get_drug_profile`, `get_landscape`, `ask`). In Claude Code:
+**Using it from Claude (MCP).** The MCP server exposes 6 tools (`search_evidence`,
+`query_trials`, `get_drug_profile`, `get_landscape`, `recent_updates`, `ask`). In Claude Code:
 
 ```bash
 claude mcp add oncoresearchai -- uv --directory /path/to/OncoResearchAI run python -m onco_research_ai.mcp_server.server

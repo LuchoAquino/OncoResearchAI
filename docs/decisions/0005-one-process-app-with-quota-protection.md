@@ -2,7 +2,6 @@
 
 - **Status:** accepted (deployment pending: plan phase 7)
 - **Date:** 2026-12-21
-- **Plan phase:** 6 (revised by section 4 of [the plan](../plans/2026-12-daily-updates-and-deploy.md))
 
 ## Context
 
@@ -45,7 +44,7 @@ path. The API and the MCP server are not deployed, but they still work locally.
 
 - **Questions per person per day** (`ASK_LIMIT_PER_USER`, default 10), plus a **daily cap for
   the whole app** (`ASK_LIMIT_GLOBAL`, default **60**). 60 leaves room for Groq's ~33 questions
-  and for Gemini as the fallback. The plan assumed about 150, based on the wrong Groq figure.
+  and for Gemini as the fallback. An earlier estimate of about 150 relied on the wrong Groq figure.
   - Counted in Postgres (`ask_usage`, migration 0005).
   - A transaction advisory lock serialises the check and the increment, so the global cap
     cannot be overshot. It also works through a transaction pooler.
