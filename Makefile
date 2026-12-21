@@ -16,7 +16,7 @@ snapshot:  ## Instantánea de Postgres + Qdrant + BM25: make snapshot NAME=2026-
 	scripts/snapshot.sh create data/snapshots/$(NAME)
 restore:  ## Restaura una instantánea: make restore NAME=2026-12-baseline
 	scripts/snapshot.sh restore data/snapshots/$(NAME)
-load:  ## Carga, limpia y enlaza los datos en Postgres
+load:  ## Aplica en Postgres las descargas pendientes (upsert + tabla de cambios)
 	uv run python -m onco_research_ai.storage.load
 quality:  ## Informe de calidad de datos (eval/reports/)
 	uv run python -m onco_research_ai.quality.checks

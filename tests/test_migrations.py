@@ -1,40 +1,13 @@
 """Las migraciones crean desde cero exactamente el esquema de models.py (se salta sin Postgres)."""
 
-import uuid
-
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from conftest import postgres_up
+from sqlalchemy import inspect
 
-from onco_research_ai.config import settings
 from onco_research_ai.storage.db import init_db
 from onco_research_ai.storage.models import Base
 
-try:
-    create_engine(settings.postgres_url).connect().close()
-    DB_UP = True
-except Exception:  # noqa: BLE001
-    DB_UP = False
-
-pytestmark = pytest.mark.skipif(not DB_UP, reason="Postgres no disponible")
-
-
-@pytest.fixture
-def empty_db():
-    """Una base vacía y desechable en el mismo servidor."""
-    name = f"onco_test_{uuid.uuid4().hex[:8]}"
-    admin = create_engine(
-        settings.postgres_url.set(database="postgres"), isolation_level="AUTOCOMMIT"
-    )
-    with admin.connect() as c:
-        c.execute(text(f'create database "{name}"'))
-    engine = create_engine(settings.postgres_url.set(database=name))
-    try:
-        yield engine
-    finally:
-        engine.dispose()
-        with admin.connect() as c:
-            c.execute(text(f'drop database "{name}" with (force)'))
-        admin.dispose()
+pytestmark = pytest.mark.skipif(not postgres_up(), reason="Postgres no disponible")
 
 
 def test_migrations_build_the_model_schema_from_scratch(empty_db):

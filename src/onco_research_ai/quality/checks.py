@@ -190,23 +190,35 @@ CHECKS = [
 ]
 
 
-def run_checks() -> list[dict]:
+def error_counts(conn) -> dict[str, int]:
+    """Filas malas por control de tipo "error" (lo que usa la puerta de calidad de la carga)."""
+    return {
+        c.name: conn.execute(text(c.sql)).scalar_one()
+        for c in CHECKS
+        if c.kind == "error"
+    }
+
+
+def run_checks(conn=None) -> list[dict]:
+    """Ejecuta todos los controles. `conn`: una conexión abierta (p. ej. dentro de la carga)."""
+    if conn is None:
+        with get_engine().connect() as own:
+            return run_checks(own)
     results = []
-    with get_engine().connect() as conn:
-        for c in CHECKS:
-            row = conn.execute(text(c.sql)).one()
-            if c.kind == "error":
-                results.append({"check": c, "bad": row[0], "ok": row[0] == 0})
-            else:
-                part, total = row
-                results.append(
-                    {
-                        "check": c,
-                        "part": part,
-                        "total": total,
-                        "pct": 100 * part / total if total else 0.0,
-                    }
-                )
+    for c in CHECKS:
+        row = conn.execute(text(c.sql)).one()
+        if c.kind == "error":
+            results.append({"check": c, "bad": row[0], "ok": row[0] == 0})
+        else:
+            part, total = row
+            results.append(
+                {
+                    "check": c,
+                    "part": part,
+                    "total": total,
+                    "pct": 100 * part / total if total else 0.0,
+                }
+            )
     return results
 
 
