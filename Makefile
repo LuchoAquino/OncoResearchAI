@@ -8,8 +8,8 @@ up:  ## Arranca Postgres y Qdrant (Docker)
 	docker compose up -d
 install:  ## Instala las dependencias
 	uv sync
-ingest:  ## Descarga los datos de las APIs a data/raw/
-	uv run python -m onco_research_ai.ingestion all
+ingest:  ## Descarga a data/raw/ (incremental; completa cada 7 días). MODE=full para forzarla
+	uv run python -m onco_research_ai.ingestion all --mode $(or $(MODE),auto) --prune
 migrate:  ## Aplica las migraciones pendientes del esquema (Alembic)
 	uv run alembic upgrade head
 snapshot:  ## Instantánea de Postgres + Qdrant + BM25: make snapshot NAME=2026-12-baseline

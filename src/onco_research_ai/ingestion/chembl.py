@@ -6,6 +6,7 @@ mecanismo de acción. Es el diccionario que usaremos para alinear las otras fuen
 
 import logging
 from collections.abc import Iterator
+from datetime import date
 
 import httpx
 
@@ -16,9 +17,10 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "chembl"
 BASE = "https://www.ebi.ac.uk/chembl/api/data"
+SUPPORTS_DELTA = False
 
 
-def query_info() -> dict:
+def query_info(since: date | None = None) -> dict:
     return {"base": BASE, "drugs": DRUGS}
 
 
@@ -43,7 +45,9 @@ def find_molecule(client: httpx.Client, name: str) -> dict:
     return candidates[0]
 
 
-def iter_pages(client: httpx.Client, max_pages: int | None = None) -> Iterator[dict]:
+def iter_pages(
+    client: httpx.Client, max_pages: int | None = None, since: date | None = None
+) -> Iterator[dict]:
     for i, name in enumerate(DRUGS):
         if max_pages and i >= max_pages:
             break

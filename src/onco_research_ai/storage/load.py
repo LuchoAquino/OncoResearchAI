@@ -69,8 +69,10 @@ def seed_drugs(session: Session) -> None:
 
 def load_all() -> None:
     init_db()
+    # Solo fotos completas: un delta contiene únicamente lo que cambió.
     runs = {
-        s: latest_complete_run(s) for s in ("clinicaltrials", "europepmc", "openfda")
+        s: latest_complete_run(s, mode="full")
+        for s in ("clinicaltrials", "europepmc", "openfda")
     }
     if missing := [s for s, r in runs.items() if r is None]:
         raise SystemExit(f"Sin descarga completa de: {missing}")
