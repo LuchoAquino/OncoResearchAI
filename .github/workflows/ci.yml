@@ -40,5 +40,7 @@ jobs:
       - run: uv sync --frozen --extra cpu
       - name: Lint
         run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+      - name: app/requirements.txt al día con uv.lock
+        run: uv run --no-sync python scripts/streamlit_requirements.py && git diff --exit-code app/requirements.txt
       - name: Tests
         run: uv run --no-sync pytest -q

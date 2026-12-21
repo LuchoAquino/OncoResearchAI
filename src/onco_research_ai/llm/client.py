@@ -57,7 +57,7 @@ MODELS: dict[str, ModelSpec] = {
         "Groq · gpt-oss-120b",
         "groq",
         "groq/openai/gpt-oss-120b",
-        "Free tier: 8,000 tokens/min, 200,000 tokens/day, 1,000 requests/day.",
+        "Free tier: 8,000 tokens/min, 200,000 tokens/day, about 100 requests/day.",
         {"reasoning_effort": "low"},
     ),
     "gemini": ModelSpec(
@@ -91,6 +91,16 @@ class NoModelAvailable(RuntimeError):
     pass
 
 
+def enabled_models() -> list[str]:
+    """Los modelos que se ofrecen. En el despliegue público no hay Ollama (no hay GPU ni
+    servidor local), así que el modelo local ni se muestra ni se intenta."""
+    return [
+        k
+        for k, spec in MODELS.items()
+        if not (settings.public_mode and spec.provider == "ollama")
+    ]
+
+
 def availability(key: str) -> tuple[bool, str]:
     """¿Se puede usar este modelo ahora? y, si no, por qué."""
     spec = MODELS[key]
@@ -120,7 +130,7 @@ def availability(key: str) -> tuple[bool, str]:
 @contextlib.contextmanager
 def use_model(key: str | None):
     """Dentro del bloque, todas las llamadas usan `key`; entrega la lista de llamadas hechas."""
-    key = key if key in MODELS else DEFAULT_MODEL
+    key = key if key in enabled_models() else DEFAULT_MODEL
     calls: list = []
     t1, t2 = _selected.set(key), _calls.set(calls)
     try:
@@ -132,7 +142,7 @@ def use_model(key: str | None):
 
 def _chain() -> list[str]:
     first = _selected.get()
-    return [first] + [k for k in MODELS if k != first]
+    return [first] + [k for k in enabled_models() if k != first]
 
 
 def _kwargs(spec: ModelSpec, messages, json_mode, temperature, max_tokens) -> dict:
@@ -225,7 +235,8 @@ def complete_json[T: BaseModel](messages: list[dict], schema: type[T], **kw) -> 
 def models_status() -> list[dict]:
     """Lista para la interfaz: cada modelo, si está disponible y su uso."""
     out = []
-    for key, spec in MODELS.items():
+    for key in enabled_models():
+        spec = MODELS[key]
         ok, why = availability(key)
         limit = settings.gemini_daily_request_limit if spec.provider == "gemini" else 0
         out.append(

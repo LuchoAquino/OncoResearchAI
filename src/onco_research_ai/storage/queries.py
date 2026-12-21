@@ -213,6 +213,16 @@ SOURCE_NAMES = {
 }
 
 
+def last_update() -> str | None:
+    """Fin de la última actualización correcta del worker o, si nunca corrió, la última carga."""
+    row = _rows(
+        "select coalesce("
+        " (select max(finished_at) from pipeline_runs where status in ('ok', 'warning')),"
+        " (select max(applied_at) from applied_runs)) as t"
+    )[0]
+    return row["t"].isoformat() if row["t"] else None
+
+
 def data_status() -> dict:
     """Cuándo se actualizaron los datos por última vez y cómo fue la última ejecución.
 

@@ -28,9 +28,9 @@ from onco_research_ai.agent.citations import (
 from onco_research_ai.agent.sql_tool import SQLResult, run_sql_tool
 from onco_research_ai.llm.client import (
     DEFAULT_MODEL,
-    MODELS,
     complete,
     complete_json,
+    enabled_models,
     use_model,
 )
 from onco_research_ai.processing.drugs_seed import SEED
@@ -268,7 +268,7 @@ def ask(question: str, model: str | None = None) -> dict:
     t = time.time()
     with use_model(model) as calls:
         state = _graph.invoke({"question": question})
-    chosen = model if model in MODELS else DEFAULT_MODEL
+    chosen = model if model in enabled_models() else DEFAULT_MODEL
     answered_by = sorted(set(calls), key=calls.index)
     cited = set(state.get("check", {}).get("cited", []))
     sources = state.get("sources", [])

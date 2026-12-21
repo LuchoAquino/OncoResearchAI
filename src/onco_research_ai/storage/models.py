@@ -344,3 +344,31 @@ class PipelineRun(Base):
     step: Mapped[str | None] = mapped_column(String(16))  # último paso empezado
     summary: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class AskUsage(Base):
+    """Preguntas al agente por persona y día (despliegue público). `client` es un hash de la IP
+    con un secreto: la IP nunca se guarda."""
+
+    __tablename__ = "ask_usage"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    client: Mapped[str] = mapped_column(String(32), primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AnswerCache(Base):
+    """Respuestas ya dadas. La clave incluye la versión de los datos (fecha de la última
+    actualización): tras cada actualización diaria, las respuestas viejas dejan de usarse."""
+
+    __tablename__ = "answer_cache"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    question: Mapped[str] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(String(16))
+    data_version: Mapped[str] = mapped_column(String(40))
+    result: Mapped[dict] = mapped_column(JSON)
+    hits: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )

@@ -1,6 +1,6 @@
 # Plan: actualización diaria automática y despliegue público
 
-- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-5 hechas (ADR 0002: dos desviaciones de la fase 2; ADR 0003: elección de BM25; ADR 0004: hosting gratuito y worker).
+- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-6 hechas (ADR 0002: dos desviaciones de la fase 2; ADR 0003: elección de BM25; ADR 0004: hosting gratuito y worker; ADR 0005: app en un proceso y protección de la cuota). Falta la 7 (despliegue: necesita las cuentas del usuario) y la 8.
 - **Revisión (2026-12-21):** coste cero. La sección 4 sustituye al hosting en VPS (fases 4, 6 y 7
   y decisiones 1-2 de la sección 3).
 - **Fecha:** 2026-12-21

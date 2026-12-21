@@ -1,5 +1,5 @@
 # Atajos para todo el flujo. `make help` lista los comandos.
-.PHONY: help up install migrate snapshot restore ingest load quality index index-medcpt pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
+.PHONY: requirements help up install migrate snapshot restore ingest load quality index index-medcpt pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
 
 help:  ## Lista los comandos
 	@grep -E "^[a-z-]+:.*##" $(MAKEFILE_LIST) | awk -F ":.*## " '{printf "  make %-16s %s\n", $$1, $$2}'
@@ -36,8 +36,10 @@ api:  ## API REST en http://localhost:8000/docs
 	uv run uvicorn onco_research_ai.api.main:app --port 8000
 mcp:  ## Servidor MCP por stdio (para Claude Desktop / Claude Code)
 	uv run python -m onco_research_ai.mcp_server.server
-ui:  ## Interfaz Streamlit en http://localhost:8501 (con la API corriendo)
+ui:  ## Interfaz Streamlit en http://localhost:8501 (sin API; API_URL=http://localhost:8000 para usarla)
 	uv run streamlit run app/streamlit_app.py
+requirements:  ## Regenera app/requirements.txt (Streamlit Cloud) desde uv.lock
+	uv run python scripts/streamlit_requirements.py
 test:  ## Tests
 	uv run pytest -q
 lint:  ## Estilo y errores comunes

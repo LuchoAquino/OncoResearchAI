@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     hc_ping_url: str = ""  # healthchecks.io: https://hc-ping.com/<uuid>
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Despliegue público (Streamlit Cloud): sin Ollama, con límite de preguntas por persona y día
+    # y un tope global diario para no agotar la cuota gratuita de Groq. En local, sin límites.
+    public_mode: bool = False
+    ask_limit_per_user: int = 10
+    # Groq da ~100 peticiones/día a gpt-oss-120b y cada pregunta gasta ~3: unas 33 preguntas;
+    # el resto lo cubre Gemini. 60 deja margen a los dos (ver ADR 0005).
+    ask_limit_global: int = 60
+    # Secreto para anonimizar la IP antes de guardarla (hash). Sin él, uno aleatorio por proceso:
+    # los contadores por persona se reinician si la app se reinicia (el tope global no).
+    rate_limit_salt: str = ""
 
     @property
     def postgres_url(self) -> URL:
@@ -58,4 +68,21 @@ class Settings(BaseSettings):
         )
 
 
-settings = Settings()
+def _streamlit_secrets() -> dict:
+    """En Streamlit Cloud los secretos llegan en st.secrets (secrets.toml). Las claves de primer
+    nivel se pasan a Settings como si fueran variables de entorno; las de entorno mandan."""
+    import os
+    import sys
+
+    if "streamlit" not in sys.modules:
+        return {}
+    try:
+        import streamlit as st
+
+        found = {k.lower(): v for k, v in st.secrets.items() if not isinstance(v, dict)}
+    except Exception:  # noqa: BLE001  (sin secrets.toml, st.secrets lanza)
+        return {}
+    return {k: v for k, v in found.items() if k.upper() not in os.environ}
+
+
+settings = Settings(**_streamlit_secrets())

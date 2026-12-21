@@ -1,19 +1,31 @@
-"""OncoResearchAI interface (Streamlit). It uses the REST API and never touches the database.
+"""OncoResearchAI interface (Streamlit).
 
-uv run streamlit run app/streamlit_app.py      (with the API running on port 8000)
+    uv run streamlit run app/streamlit_app.py
+
+Two ways to reach the data and the agent:
+- API_URL set (e.g. http://localhost:8000): through the REST API, as a separate process.
+- API_URL empty (default, and on Streamlit Community Cloud, which runs a single process): the
+  interface calls the project's code directly (onco_research_ai.service), same functions.
 """
 
 import html
+import json
 import os
 import re
+import sys
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import altair as alt
 import httpx
 import pandas as pd
 import streamlit as st
 
-API = os.getenv("API_URL", "http://localhost:8000")
+API = os.getenv("API_URL", "").rstrip("/")
+try:  # en Streamlit Cloud el paquete no se instala: se importa desde src/
+    import onco_research_ai  # noqa: F401
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 st.set_page_config(
     page_title="OncoResearchAI", page_icon=":material/biotech:", layout="wide"
 )
@@ -328,22 +340,88 @@ def styled(chart: alt.Chart, height: int = 320) -> alt.Chart:
     )
 
 
-# ---------------------------------------------------------------- API access
+# ---------------------------------------------------------------- data access
+class LimitReached(Exception):
+    """No questions left today (public deployment)."""
+
+
+def client_id() -> str:
+    """Who is asking: their IP (hashed before it is stored, see service.client_key)."""
+    ip = getattr(st.context, "ip_address", None)
+    forwarded = (st.context.headers or {}).get("X-Forwarded-For", "")
+    # Sin IP (p. ej. localhost) todos comparten un cupo: un id por sesión se saltaría el
+    # límite con solo recargar la página.
+    return ip or forwarded.split(",")[0].strip() or "unknown"
+
+
+def call(path: str, params: dict | None = None, method: str = "GET", timeout=60):
+    """One entry point for the interface, with the API or without it."""
+    params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+    if API:
+        headers = {"X-Forwarded-For": client_id()}
+        if method == "GET":
+            r = httpx.get(
+                f"{API}{path}", params=params, headers=headers, timeout=timeout
+            )
+        else:
+            r = httpx.post(
+                f"{API}{path}", json=params, headers=headers, timeout=timeout
+            )
+        if r.status_code == 429:
+            raise LimitReached(r.json().get("detail", "No questions left today."))
+        r.raise_for_status()
+        return r.json()
+    return json.loads(
+        json.dumps(_local(path, params), default=str)
+    )  # igual que por HTTP
+
+
+def _local(path: str, p: dict):
+    from onco_research_ai import service
+    from onco_research_ai.storage import queries
+
+    if path.startswith("/drugs/"):
+        profile = queries.drug_profile(path.removeprefix("/drugs/"))
+        if profile is None:
+            raise LookupError(f"Unknown drug: {path.removeprefix('/drugs/')}")
+        return profile
+    if path == "/ask":
+        try:
+            return service.ask(p["question"], p.get("model"), client_id())
+        except service.LimitReached as exc:
+            raise LimitReached(str(exc)) from None
+    routes = {
+        "/health": service.health,
+        "/drugs": queries.list_drugs,
+        "/status": queries.data_status,
+        "/landscape": queries.landscape,
+        "/models": service.models,
+        "/updates": lambda: service.updates(**p),
+        "/search": lambda: service.search(**p),
+        "/quota": lambda: {"quota": service.quota(client_id())},
+    }
+    return routes[path]()
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get(path: str, **params):
-    r = httpx.get(
-        f"{API}{path}", params={k: v for k, v in params.items() if v}, timeout=60
-    )
-    r.raise_for_status()
-    return r.json()
+    return call(path, params)
 
 
 def fetch_models() -> list[dict]:
     """Estado y uso de los modelos. Sin caché: el uso cambia con cada pregunta."""
     try:
-        return httpx.get(f"{API}/models", timeout=10).json()
+        return call("/models", timeout=10)
     except Exception:  # noqa: BLE001
         return []
+
+
+def fetch_quota() -> dict | None:
+    """Questions left today for this person (None: no limits, local use)."""
+    try:
+        return call("/quota", timeout=10)["quota"]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def usage_card(m: dict, selected: bool) -> str:
@@ -386,9 +464,7 @@ def usage_card(m: dict, selected: bool) -> str:
 
 
 def post(path: str, body: dict, timeout: int = 180):
-    r = httpx.post(f"{API}{path}", json=body, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    return call(path, body, method="POST", timeout=timeout)
 
 
 def source_html(s: dict, score: float | None = None) -> str:
@@ -420,15 +496,20 @@ def chips(items: list[tuple[str, str]]) -> str:
     )
 
 
-# ---------------------------------------------------------------- API check
+# ---------------------------------------------------------------- startup check
 try:
     health = get("/health")
-except Exception:  # noqa: BLE001
-    st.error(
-        f"The interface cannot reach the API at {API}. Start it in another terminal with "
-        "`make api` (or `uv run uvicorn onco_research_ai.api.main:app --port 8000`) and "
-        "reload this page."
-    )
+except Exception as exc:  # noqa: BLE001
+    if API:
+        st.error(
+            f"The interface cannot reach the API at {API}. Start it in another terminal "
+            "with `make api`, or leave API_URL empty to run without it, and reload this page."
+        )
+    else:
+        st.error(
+            "The interface cannot reach the database or the search index "
+            f"({type(exc).__name__}). Locally, start them with `make up`."
+        )
     st.stop()
 pg = health["postgres"]
 DRUGS = get("/drugs")
@@ -564,9 +645,21 @@ by a source, or what to review.</span></div>
         unsafe_allow_html=True,
     )
 
+    quota = fetch_quota()  # None: no limits (local use)
+    out_of_questions = quota is not None and quota["left"] == 0
     question = st.chat_input(
-        "Type your question, for example: which relatlimab trials are active?"
+        "No questions left today. The examples below still work if already answered."
+        if out_of_questions
+        else "Type your question, for example: which relatlimab trials are active?",
+        disabled=out_of_questions,
     )
+    if quota is not None:
+        st.caption(
+            "The app used all its free questions for today. It opens again at 00:00 UTC."
+            if quota["global_exhausted"]
+            else f"{quota['left']} of {quota['limit']} questions left today. Repeated "
+            "questions are free. The count resets at 00:00 UTC."
+        )
     clicked = None
     if not st.session_state.history:  # empty state: show what can be asked
         cols = st.columns(3, gap="large")
@@ -603,8 +696,13 @@ by a source, or what to review.</span></div>
                     expanded=False,
                 )
                 st.rerun()  # redraw without the examples and with the answer on top
+            except LimitReached as exc:
+                status.update(
+                    label="No questions left today", state="error", expanded=True
+                )
+                st.warning(str(exc))
             except Exception as exc:  # noqa: BLE001
-                status.update(label="Could not answer", state="error")
+                status.update(label="Could not answer", state="error", expanded=True)
                 st.error(
                     f"The assistant failed ({exc}). If it says 429, the free Groq per-minute "
                     "quota ran out: wait a minute and try again."
@@ -619,6 +717,8 @@ by a source, or what to review.</span></div>
         )
         c = res["check"]
         badges = [("accent", ROUTE[res["route"]])]
+        if res.get("cached"):
+            badges.append(("ok", "Same question answered before, with today's data"))
         llm = res.get("llm")
         if llm:
             names = {k: MODEL_LABEL.get(k, k) for k in llm["answered_by"]}

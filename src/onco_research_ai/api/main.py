@@ -6,11 +6,12 @@ uv run uvicorn onco_research_ai.api.main:app --port 8000
 import logging
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from onco_research_ai import service
 from onco_research_ai.logging_config import setup_logging
-from onco_research_ai.storage import queries, vectorstore
+from onco_research_ai.storage import queries
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -48,44 +49,44 @@ class AskRequest(BaseModel):
 @app.get("/health")
 def health() -> dict:
     """Comprueba Postgres y Qdrant."""
-    out = {"postgres": queries.health()}
-    client = vectorstore.get_client()
-    out["qdrant"] = {
-        c.name: client.count(c.name).count for c in client.get_collections().collections
-    }
-    return out
+    return service.health()
 
 
 @app.post("/search")
 def search(req: SearchRequest) -> list[dict]:
     """Búsqueda híbrida (BM25 + vectores + reranker). Devuelve un trozo por documento."""
-    from onco_research_ai.agent.graph import (
-        get_retriever,
-    )  # carga los modelos solo al usarse
-
-    drug = queries.resolve_drug(req.drug) if req.drug else None
-    if req.drug and not drug:
-        raise HTTPException(404, f"Unknown drug: {req.drug}")
-    hits = get_retriever().search(
-        req.query, k=req.k, source=req.source, drugs=drug, phases=req.phase
-    )
-    return [{"score": round(h.score, 3), **h.payload} for h in hits]
+    try:
+        return service.search(req.query, req.k, req.source, req.drug, req.phase)
+    except service.UnknownDrug:
+        raise HTTPException(404, f"Unknown drug: {req.drug}") from None
 
 
 @app.get("/models")
 def models() -> list[dict]:
     """The selectable LLMs, whether each is available now, and how much each has been used."""
-    from onco_research_ai.llm.client import models_status
+    return service.models()
 
-    return models_status()
+
+def _client(request: Request) -> str:
+    """Quién pregunta: la IP (detrás de un proxy, la primera de X-Forwarded-For)."""
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
 
 
 @app.post("/ask")
-def ask(req: AskRequest) -> dict:
-    """Agente: decide entre SQL y búsqueda, responde citando y verifica sus citas."""
-    from onco_research_ai.agent.graph import ask as agent_ask
+def ask(req: AskRequest, request: Request) -> dict:
+    """Agente: decide entre SQL y búsqueda, responde citando y verifica sus citas.
+    Respuestas en caché; en modo público, límite de preguntas por persona y día (429)."""
+    try:
+        return service.ask(req.question, req.model, _client(request))
+    except service.LimitReached as exc:
+        raise HTTPException(429, str(exc)) from None
 
-    return agent_ask(req.question, req.model)
+
+@app.get("/quota")
+def quota(request: Request) -> dict:
+    """Preguntas que te quedan hoy (null si la app no tiene límites)."""
+    return {"quota": service.quota(_client(request))}
 
 
 @app.get("/drugs")
@@ -155,10 +156,7 @@ def updates(
 ) -> dict:
     """Novedades detectadas por la actualización diaria: ensayos nuevos, cambios de estado o de
     fase, resultados publicados, artículos nuevos, fichas FDA actualizadas..."""
-    if drug and not queries.resolve_drug(drug):
-        raise HTTPException(404, f"Unknown drug: {drug}")
-    return {
-        "days": days,
-        "summary": queries.changes_summary(days, drug),
-        "changes": queries.recent_changes(days, drug, entity, change_type, limit),
-    }
+    try:
+        return service.updates(days, drug, entity, change_type, limit)
+    except service.UnknownDrug:
+        raise HTTPException(404, f"Unknown drug: {drug}") from None
