@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 
 from onco_research_ai.evaluation.golden_set import load
-from onco_research_ai.retrieval.bm25 import BM25Index
+from onco_research_ai.retrieval.bm25 import BM25Search
 from onco_research_ai.retrieval.embedder import Embedder
 from onco_research_ai.retrieval.hybrid import Reranker, Retriever
 
@@ -45,7 +45,7 @@ def evaluate(retriever: Retriever, questions: list[dict]) -> dict:
 
 def main() -> None:
     questions = load()
-    bm25 = BM25Index.load()
+    bm25 = BM25Search()
     emb = {
         "minilm": Embedder("minilm"),
         "medcpt": Embedder("medcpt", queries_only=True),

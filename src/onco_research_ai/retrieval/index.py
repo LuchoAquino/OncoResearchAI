@@ -1,14 +1,25 @@
-"""Lee Postgres, trocea, calcula embeddings y los guarda en Qdrant.
+"""Lee Postgres, trocea, calcula embeddings y los guarda en Qdrant. Incremental por defecto.
 
-uv run python -m onco_research_ai.retrieval.index --model minilm
+uv run python -m onco_research_ai.retrieval.index --model minilm           # solo lo que cambió
+uv run python -m onco_research_ai.retrieval.index --model minilm --full    # recrea la colección
+
+Incremental: por documento se calcula `doc_hash` (su content_hash de la carga + los fármacos
+enlazados + la versión del troceado) y se compara con la tabla `indexed_docs`:
+- nuevo o cambiado  -> se borran sus trozos viejos y se embeben los nuevos;
+- ya no está        -> se borran sus trozos.
+Los PDFs de congresos (source=congress) no se tocan: tienen su propio script.
+Se guarda el avance por lotes: si se corta, la siguiente ejecución termina el trabajo.
 """
 
 import argparse
+import hashlib
 import logging
 import time
 from collections import defaultdict
+from collections.abc import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from onco_research_ai.processing.chunking import Chunk, split_text
@@ -17,6 +28,7 @@ from onco_research_ai.storage import vectorstore
 from onco_research_ai.storage.db import get_engine
 from onco_research_ai.storage.models import (
     Drug,
+    IndexedDoc,
     Label,
     LabelDrug,
     LabelSection,
@@ -30,25 +42,84 @@ logger = logging.getLogger(__name__)
 CHUNK_TOKENS = (
     180  # deja margen bajo el límite de 256 de MiniLM para el título que se antepone
 )
+# Súbela si cambia el troceado o el payload: todos los hashes cambian y se reindexa todo.
+CHUNKING_VERSION = "1"
+DOCS_PER_BATCH = 400  # documentos por lote (se guarda el avance tras cada uno)
+SOURCES = {
+    "trial",
+    "publication",
+    "label",
+}  # lo que gestiona este script (no "congress")
+POINTS_PER_UPSERT = 256  # puntos por petición a Qdrant (límite de 32 MB por petición)
 
 
-def _drug_names(s: Session, link, key_col) -> dict[str, list[str]]:
+def _drug_names(s: Session, link, key_col, ids=None) -> dict[str, list[str]]:
+    q = select(key_col, Drug.canonical_name).join(Drug, Drug.id == link.drug_id)
+    if ids is not None:
+        q = q.where(key_col.in_(ids))
     out = defaultdict(list)
-    for key, name in s.execute(
-        select(key_col, Drug.canonical_name).join(Drug, Drug.id == link.drug_id)
-    ):
+    for key, name in s.execute(q):
         out[key].append(name)
     return out
 
 
-def build_chunks(s: Session, count) -> list[Chunk]:
+# ---------------------------------------------------------------- qué hay que indexar
+def doc_hashes(s: Session) -> dict[str, tuple[str, str]]:
+    """{doc_id: (source, doc_hash)} de todo lo que debería estar indexado."""
+    rows = [
+        (
+            "trial",
+            TrialDrug,
+            TrialDrug.nct_id,
+            select(Trial.nct_id, Trial.content_hash),
+        ),
+        (
+            "publication",
+            PublicationDrug,
+            PublicationDrug.publication_id,
+            select(Publication.id, Publication.content_hash).where(
+                Publication.abstract.is_not(None)
+            ),
+        ),
+        (
+            "label",
+            LabelDrug,
+            LabelDrug.set_id,
+            select(Label.set_id, Label.content_hash),
+        ),
+    ]
+    out = {}
+    for source, link, key_col, query in rows:
+        drugs = _drug_names(s, link, key_col)
+        for doc_id, chash in s.execute(query):
+            key = f"{CHUNKING_VERSION}|{chash or ''}|{','.join(sorted(drugs[doc_id]))}"
+            out[doc_id] = (source, hashlib.sha256(key.encode()).hexdigest())
+    return out
+
+
+def plan_sync(
+    current: dict[str, tuple[str, str]], indexed: dict[str, str]
+) -> tuple[list[str], list[str]]:
+    """(documentos a (re)indexar, documentos a borrar del índice)."""
+    to_index = sorted(d for d, (_, h) in current.items() if indexed.get(d) != h)
+    to_delete = sorted(d for d in indexed if d not in current)
+    return to_index, to_delete
+
+
+# ---------------------------------------------------------------- troceado
+def build_chunks(s: Session, count, ids: Iterable[str] | None = None) -> list[Chunk]:
+    """Trozos de los documentos `ids` (todos si es None)."""
+    ids = None if ids is None else list(ids)
     chunks: list[Chunk] = []
-    trial_drugs = _drug_names(s, TrialDrug, TrialDrug.nct_id)
-    pub_drugs = _drug_names(s, PublicationDrug, PublicationDrug.publication_id)
-    label_drugs = _drug_names(s, LabelDrug, LabelDrug.set_id)
+    trial_drugs = _drug_names(s, TrialDrug, TrialDrug.nct_id, ids)
+    pub_drugs = _drug_names(s, PublicationDrug, PublicationDrug.publication_id, ids)
+    label_drugs = _drug_names(s, LabelDrug, LabelDrug.set_id, ids)
+
+    def only(query, col):
+        return query if ids is None else query.where(col.in_(ids))
 
     # 1) Ensayos: título + resumen (casi siempre cabe en un solo trozo)
-    for t in s.scalars(select(Trial)):
+    for t in s.scalars(only(select(Trial), Trial.nct_id)):
         body = f"{t.brief_title}. {t.brief_summary or ''}".strip()
         for i, text in enumerate(split_text(body, count, CHUNK_TOKENS)):
             chunks.append(
@@ -72,7 +143,8 @@ def build_chunks(s: Session, count) -> list[Chunk]:
             )
 
     # 2) Artículos: el título se antepone a CADA trozo para que no pierda contexto
-    for p in s.scalars(select(Publication).where(Publication.abstract.is_not(None))):
+    pubs = select(Publication).where(Publication.abstract.is_not(None))
+    for p in s.scalars(only(pubs, Publication.id)):
         for i, body in enumerate(split_text(p.abstract, count, CHUNK_TOKENS)):
             text = f"{p.title} {body}"
             chunks.append(
@@ -94,10 +166,8 @@ def build_chunks(s: Session, count) -> list[Chunk]:
             )
 
     # 3) Fichas FDA: una sección puede tener 59 000 tokens, de ahí el troceado
-    rows = s.execute(
-        select(LabelSection, Label).join(Label, Label.set_id == LabelSection.set_id)
-    )
-    for sec, lab in rows:
+    rows = select(LabelSection, Label).join(Label, Label.set_id == LabelSection.set_id)
+    for sec, lab in s.execute(only(rows, Label.set_id)):
         name = lab.brand_name or lab.generic_name or "FDA label"
         for i, body in enumerate(split_text(sec.text, count, CHUNK_TOKENS)):
             text = f"{name} — {sec.name}: {body}"
@@ -121,41 +191,116 @@ def build_chunks(s: Session, count) -> list[Chunk]:
     return chunks
 
 
-def main(model_key: str, batch: int) -> None:
-    emb = Embedder(model_key)
-    with Session(get_engine()) as s:
-        chunks = build_chunks(
-            s, chunk_token_counter()
-        )  # mismos trozos para todos los modelos
-    by_source = defaultdict(int)
-    for c in chunks:
-        by_source[c.payload["source"]] += 1
-    logger.info("%d trozos: %s", len(chunks), dict(by_source))
-
-    client = vectorstore.get_client()
-    name = vectorstore.collection_name(model_key)
-    vectorstore.recreate_collection(client, name, emb.dim)
-
+# ---------------------------------------------------------------- sincronización
+def sync(
+    model_key: str = "minilm",
+    full: bool = False,
+    embedder: Embedder | None = None,
+    client=None,
+    engine=None,
+    collection: str | None = None,
+    encode_batch: int = 32,
+) -> dict:
+    """Deja la colección al día con Postgres y devuelve un resumen."""
+    client = client or vectorstore.get_client()
+    name = collection or vectorstore.collection_name(model_key)
     t0 = time.time()
-    for start in range(0, len(chunks), batch):
-        part = chunks[start : start + batch]
-        vectors = emb.encode([c.text for c in part], batch_size=32)
-        vectorstore.upsert(
-            client, name, [c.point_id for c in part], vectors, [c.payload for c in part]
+    with Session(engine or get_engine()) as s:
+        current = doc_hashes(s)
+        if full or not client.collection_exists(name):
+            embedder = embedder or Embedder(model_key)
+            vectorstore.recreate_collection(client, name, embedder.dim)
+            s.execute(delete(IndexedDoc).where(IndexedDoc.collection == name))
+            s.commit()
+        vectorstore.ensure_indexes(client, name)
+        indexed = dict(
+            s.execute(
+                select(IndexedDoc.doc_id, IndexedDoc.doc_hash).where(
+                    IndexedDoc.collection == name
+                )
+            ).all()
         )
-        if (start // batch) % 10 == 0:
-            logger.info(
-                "%d/%d trozos (%.0f s)",
-                start + len(part),
-                len(chunks),
-                time.time() - t0,
+        to_index, to_delete = plan_sync(current, indexed)
+        # Barrido de huérfanos: trozos de documentos que ya no existen y que `indexed_docs` no
+        # conoce (p. ej. indexados antes de existir la tabla). Leer los doc_id cuesta ~1 s.
+        in_qdrant = {
+            p["doc_id"]
+            for p in vectorstore.scroll_payloads(client, name, ["doc_id", "source"])
+            if p.get("source") in SOURCES
+        }
+        to_delete = sorted(set(to_delete) | (in_qdrant - current.keys()))
+        summary = {"collection": name, "indexed": 0, "chunks": 0, "deleted": 0}
+        if to_delete:
+            vectorstore.delete_docs(client, name, to_delete)
+            s.execute(
+                delete(IndexedDoc).where(
+                    IndexedDoc.collection == name, IndexedDoc.doc_id.in_(to_delete)
+                )
             )
-    logger.info(
-        "Colección %s: %d puntos en %.0f s",
-        name,
-        client.count(name).count,
-        time.time() - t0,
-    )
+            s.commit()
+            summary["deleted"] = len(to_delete)
+        if to_index:
+            embedder = embedder or Embedder(model_key)
+            count = chunk_token_counter()
+            logger.info("%s: %d documentos por indexar", name, len(to_index))
+            for start in range(0, len(to_index), DOCS_PER_BATCH):
+                ids = to_index[start : start + DOCS_PER_BATCH]
+                chunks = build_chunks(s, count, ids)
+                vectorstore.delete_docs(
+                    client, name, ids
+                )  # trozos de la versión anterior
+                # en tandas: una ficha FDA da cientos de trozos y Qdrant limita cada petición
+                for i in range(0, len(chunks), POINTS_PER_UPSERT):
+                    part = chunks[i : i + POINTS_PER_UPSERT]
+                    vectors = embedder.encode(
+                        [c.text for c in part], batch_size=encode_batch
+                    )
+                    vectorstore.upsert(
+                        client,
+                        name,
+                        [c.point_id for c in part],
+                        vectors,
+                        [c.payload for c in part],
+                    )
+                n_chunks = defaultdict(int)
+                for c in chunks:
+                    n_chunks[c.payload["doc_id"]] += 1
+                stmt = insert(IndexedDoc).values(
+                    [
+                        {
+                            "collection": name,
+                            "doc_id": d,
+                            "source": current[d][0],
+                            "doc_hash": current[d][1],
+                            "n_chunks": n_chunks[d],
+                        }
+                        for d in ids
+                    ]
+                )
+                s.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=["collection", "doc_id"],
+                        set_={
+                            "doc_hash": stmt.excluded.doc_hash,
+                            "n_chunks": stmt.excluded.n_chunks,
+                            "indexed_at": stmt.excluded.indexed_at,
+                        },
+                    )
+                )
+                s.commit()  # avance guardado: si se corta, se sigue desde aquí
+                summary["indexed"] += len(ids)
+                summary["chunks"] += len(chunks)
+                logger.info(
+                    "%s: %d/%d documentos (%.0f s)",
+                    name,
+                    min(start + DOCS_PER_BATCH, len(to_index)),
+                    len(to_index),
+                    time.time() - t0,
+                )
+    summary["points"] = client.count(name).count
+    summary["secs"] = round(time.time() - t0, 1)
+    logger.info("Indexado: %s", summary)
+    return summary
 
 
 if __name__ == "__main__":
@@ -163,7 +308,7 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="minilm", choices=list(MODELS))
-    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--full", action="store_true", help="recrea la colección entera")
     args = ap.parse_args()
     setup_logging()
-    main(args.model, args.batch)
+    sync(args.model, full=args.full)

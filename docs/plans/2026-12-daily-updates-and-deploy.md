@@ -1,6 +1,6 @@
 # Plan: actualización diaria automática y despliegue público
 
-- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-2 hechas (ver ADR 0002 para dos desviaciones de la fase 2).
+- **Estado:** aprobado el 2026-12-21 con las opciones recomendadas de la sección 3. Fases 0-3 hechas (ver ADR 0002 para dos desviaciones de la fase 2; ADR 0003 para la elección de BM25).
 - **Fecha:** 2026-12-21
 - **Objetivo:** los datos se actualizan solos una vez al día y la app está desplegada en una URL
   pública con HTTPS, para que otras personas la prueben (prototipo en producción, no producto).

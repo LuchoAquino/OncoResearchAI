@@ -1,5 +1,5 @@
 # Atajos para todo el flujo. `make help` lista los comandos.
-.PHONY: help up install migrate snapshot restore ingest load quality index index-medcpt bm25 pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
+.PHONY: help up install migrate snapshot restore ingest load quality index index-medcpt pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
 
 help:  ## Lista los comandos
 	@grep -E "^[a-z-]+:.*##" $(MAKEFILE_LIST) | awk -F ":.*## " '{printf "  make %-16s %s\n", $$1, $$2}'
@@ -12,7 +12,7 @@ ingest:  ## Descarga a data/raw/ (incremental; completa cada 7 días). MODE=full
 	uv run python -m onco_research_ai.ingestion all --mode $(or $(MODE),auto) --prune
 migrate:  ## Aplica las migraciones pendientes del esquema (Alembic)
 	uv run alembic upgrade head
-snapshot:  ## Instantánea de Postgres + Qdrant + BM25: make snapshot NAME=2026-12-baseline
+snapshot:  ## Instantánea de Postgres + Qdrant: make snapshot NAME=2026-12-baseline
 	scripts/snapshot.sh create data/snapshots/$(NAME)
 restore:  ## Restaura una instantánea: make restore NAME=2026-12-baseline
 	scripts/snapshot.sh restore data/snapshots/$(NAME)
@@ -20,11 +20,10 @@ load:  ## Aplica en Postgres las descargas pendientes (upsert + tabla de cambios
 	uv run python -m onco_research_ai.storage.load
 quality:  ## Informe de calidad de datos (eval/reports/)
 	uv run python -m onco_research_ai.quality.checks
-index:  ## Indexa los textos en Qdrant con MiniLM (~6 min en GPU) y crea el índice BM25
-	uv run python -m onco_research_ai.retrieval.index --model minilm
-	uv run python -m onco_research_ai.retrieval.bm25
+index:  ## Indexa en Qdrant solo lo que cambió (vectores MiniLM + BM25). FULL=1 lo rehace todo (~6 min en GPU)
+	uv run python -m onco_research_ai.retrieval.index --model minilm $(if $(FULL),--full)
 index-medcpt:  ## Indexa también con MedCPT (~35 min en GPU; solo para comparar)
-	uv run python -m onco_research_ai.retrieval.index --model medcpt
+	uv run python -m onco_research_ai.retrieval.index --model medcpt $(if $(FULL),--full)
 pdfs:  ## Indexa los PDFs de congresos de data/manual_pdfs/
 	uv run python -m onco_research_ai.ingestion.manual_pdfs
 extract:  ## Extractor LLM sobre 20 artículos más (usa cuota de Groq)

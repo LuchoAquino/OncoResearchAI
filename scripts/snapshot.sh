@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instantánea completa de los datos servidos (Postgres + colecciones de Qdrant + BM25).
+# Instantánea completa de los datos servidos (Postgres + colecciones de Qdrant).
 #
 #   scripts/snapshot.sh create  data/snapshots/<nombre>
 #   scripts/snapshot.sh restore data/snapshots/<nombre>
@@ -25,7 +25,6 @@ create)
     curl -sf -o "$dir/$c.snapshot" "$QDRANT/collections/$c/snapshots/$name"
     curl -sf -X DELETE "$QDRANT/collections/$c/snapshots/$name" >/dev/null # no dejarla dentro del contenedor
   done
-  [ -f data/indexes/bm25_chunks.pkl ] && cp data/indexes/bm25_chunks.pkl "$dir/"
   ls data/raw/*/ >"$dir/raw_runs.txt" # qué descargas crudas había cargadas
   echo "Instantánea creada en $dir"
   ;;
@@ -36,7 +35,6 @@ restore)
     curl -sf -X POST "$QDRANT/collections/$c/snapshots/upload?priority=snapshot&wait=true" \
       -H "Content-Type: multipart/form-data" -F "snapshot=@$f" >/dev/null
   done
-  [ -f "$dir/bm25_chunks.pkl" ] && mkdir -p data/indexes && cp "$dir/bm25_chunks.pkl" data/indexes/
   echo "Instantánea $dir restaurada"
   ;;
 *)

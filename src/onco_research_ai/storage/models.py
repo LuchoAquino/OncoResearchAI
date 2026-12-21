@@ -301,3 +301,23 @@ class Change(Base):
     new_value: Mapped[str | None] = mapped_column(Text)
     # Cuándo ocurrió en la fuente (última actualización del ensayo, indexado del artículo...).
     source_date: Mapped[date | None] = mapped_column(Date)
+
+
+class IndexedDoc(Base):
+    """Qué versión de cada documento está indexada en cada colección de Qdrant.
+
+    `doc_hash` resume todo lo que va a Qdrant (texto + metadatos como fármacos o estado): si el
+    documento cambia en Postgres, su hash ya no coincide y el indexado incremental lo rehace.
+    Los PDFs de congresos no están aquí: tienen su propio script (ingestion/manual_pdfs.py).
+    """
+
+    __tablename__ = "indexed_docs"
+
+    collection: Mapped[str] = mapped_column(String(64), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(16))  # trial | publication | label
+    doc_hash: Mapped[str] = mapped_column(String(64))
+    n_chunks: Mapped[int] = mapped_column(Integer)
+    indexed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
