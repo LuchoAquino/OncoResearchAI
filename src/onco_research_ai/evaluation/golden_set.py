@@ -20,7 +20,8 @@ from pydantic import BaseModel
 
 from onco_research_ai.llm.client import complete_json
 from onco_research_ai.processing.drugs_seed import SEED
-from onco_research_ai.retrieval.bm25 import BM25Index
+from onco_research_ai.retrieval.bm25 import COLLECTION
+from onco_research_ai.storage import vectorstore
 
 logger = logging.getLogger(__name__)
 OUT = Path("eval/golden_set.jsonl")
@@ -58,9 +59,8 @@ def code_variant(question: str) -> str | None:
 
 def build() -> None:
     rng = random.Random(SEED_RANDOM)
-    index = BM25Index.load()
     by_source: dict[str, list[dict]] = {}
-    for p in index.payloads:
+    for p in vectorstore.scroll_payloads(vectorstore.get_client(), COLLECTION):
         if len(p["text"]) > 400:  # trozos con algo de contenido
             by_source.setdefault(p["source"], []).append(p)
 

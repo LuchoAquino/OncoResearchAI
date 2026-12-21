@@ -6,3 +6,5 @@ __pycache__/
 data/
 .ruff_cache/
 .pytest_cache/
+.streamlit/secrets.toml
+.env.cloud

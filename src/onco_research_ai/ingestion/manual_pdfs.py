@@ -21,7 +21,6 @@ from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchVa
 from sqlalchemy.orm import Session
 
 from onco_research_ai.processing.chunking import Chunk, split_text
-from onco_research_ai.retrieval.bm25 import BM25Index
 from onco_research_ai.retrieval.embedder import Embedder, chunk_token_counter
 from onco_research_ai.storage import vectorstore
 from onco_research_ai.storage.db import get_engine
@@ -116,7 +115,6 @@ def main(models: list[str]) -> None:
                 [c.payload for c in chunks],
             )
         logger.info("%s: %d trozos de congresos indexados", name, len(chunks))
-    BM25Index.build()  # el índice de palabras se reconstruye para incluir (o quitar) los PDFs
     if not chunks:
         logger.info("No hay PDFs en %s: nada que indexar.", PDF_DIR)
 

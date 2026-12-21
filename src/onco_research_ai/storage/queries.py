@@ -193,3 +193,142 @@ def health() -> dict:
         "select (select count(*) from trials) trials, (select count(*) from publications) "
         "publications, (select count(*) from labels) labels"
     )[0]
+
+
+# ---------------------------------------------------------------- actualización y novedades
+CHANGE_TYPES = (
+    "new",
+    "status_change",
+    "phase_change",
+    "results_posted",
+    "preprint_published",
+    "replaced",
+    "label_updated",
+    "removed",
+)
+SOURCE_NAMES = {
+    "clinicaltrials": "ClinicalTrials.gov",
+    "europepmc": "Europe PMC",
+    "openfda": "openFDA",
+}
+
+
+def last_update() -> str | None:
+    """Fin de la última actualización correcta del worker o, si nunca corrió, la última carga."""
+    row = _rows(
+        "select coalesce("
+        " (select max(finished_at) from pipeline_runs where status in ('ok', 'warning')),"
+        " (select max(applied_at) from applied_runs)) as t"
+    )[0]
+    return row["t"].isoformat() if row["t"] else None
+
+
+def data_status() -> dict:
+    """Cuándo se actualizaron los datos por última vez y cómo fue la última ejecución.
+
+    `last_update` es el fin de la última actualización correcta (ok o warning) del worker; si
+    nunca corrió el worker (instalación local antigua), la última carga de applied_runs.
+    """
+    last_ok = _rows(
+        "select finished_at from pipeline_runs where status in ('ok', 'warning') "
+        "order by finished_at desc limit 1"
+    )
+    last_run = _rows(
+        "select status, trigger, step, started_at, finished_at, error from pipeline_runs "
+        "order by started_at desc limit 1"
+    )
+    sources = _rows(
+        "select distinct on (source) source, run_name, mode, source_meta, applied_at "
+        "from applied_runs order by source, applied_at desc, run_name desc"
+    )
+    fallback = max((s["applied_at"] for s in sources), default=None)
+    return _clean(
+        {
+            "last_update": last_ok[0]["finished_at"] if last_ok else fallback,
+            "last_run": _clean(last_run[0]) if last_run else None,
+            "sources": [
+                _clean({**s, "name": SOURCE_NAMES.get(s["source"], s["source"])})
+                for s in sources
+            ],
+            "counts": health(),
+        }
+    )
+
+
+# ids de los fármacos vinculados al documento de un cambio (si aún existe)
+_CHANGE_DRUG_IDS = """
+    select td.drug_id from trial_drugs td
+     where c.entity = 'trial' and td.nct_id = c.entity_id
+    union all
+    select pd.drug_id from publication_drugs pd
+     where c.entity = 'publication' and pd.publication_id = c.entity_id
+    union all
+    select ld.drug_id from label_drugs ld
+     where c.entity = 'label' and ld.set_id = c.entity_id
+"""
+_CHANGE_DRUGS = (
+    "(select array_agg(distinct d.canonical_name) from drugs d "
+    f"where d.id in ({_CHANGE_DRUG_IDS}))"
+)
+_CHANGE_URL = """
+    case c.entity
+      when 'trial' then 'https://clinicaltrials.gov/study/' || c.entity_id
+      when 'publication' then 'https://europepmc.org/article/'
+           || split_part(c.entity_id, ':', 1) || '/' || split_part(c.entity_id, ':', 2)
+      when 'label' then 'https://dailymed.nlm.nih.gov/dailymed/lookup.cfm?setid=' || c.entity_id
+    end
+"""
+_CHANGE_FILTER = """
+    from changes c
+    where c.detected_at >= now() - make_interval(days => :days)
+      and (cast(:entity as text) is null or c.entity = :entity)
+      and (cast(:change_type as text) is null or c.change_type = :change_type)
+      and (cast(:drug as text) is null or exists (
+            select 1 from drugs d where d.canonical_name = :drug
+               and d.id in ({ids})))
+"""
+
+
+def recent_changes(
+    days: int = 7,
+    drug: str | None = None,
+    entity: str | None = None,
+    change_type: str | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    """Novedades detectadas por la carga en los últimos `days` días, de la más reciente a la más
+    antigua. `drug` acepta marca o código; `entity`: trial | publication | label."""
+    if drug:
+        drug = resolve_drug(drug) or drug.lower()
+    sql = (
+        f"select c.detected_at, c.entity, c.entity_id, c.change_type, c.title, "
+        f"c.old_value, c.new_value, c.source_date, {_CHANGE_DRUGS} as drugs, "
+        f"{_CHANGE_URL} as url "
+        + _CHANGE_FILTER.format(ids=_CHANGE_DRUG_IDS)
+        + " order by c.detected_at desc, c.source_date desc nulls last, c.id desc"
+        " limit :limit"
+    )
+    rows = _rows(
+        sql,
+        days=min(days, 365),
+        drug=drug,
+        entity=entity,
+        change_type=change_type,
+        limit=min(limit, 1000),
+    )
+    return [_clean(r) for r in rows]
+
+
+def changes_summary(days: int = 7, drug: str | None = None) -> list[dict]:
+    """Cuántas novedades de cada tipo hay en la ventana (para los contadores de la UI)."""
+    if drug:
+        drug = resolve_drug(drug) or drug.lower()
+    return _rows(
+        "select c.entity, c.change_type, count(*) n "
+        + _CHANGE_FILTER.format(ids=_CHANGE_DRUG_IDS)
+        + " group by 1, 2 order by 3 desc",
+        days=min(days, 365),
+        drug=drug,
+        entity=None,
+        change_type=None,
+    )

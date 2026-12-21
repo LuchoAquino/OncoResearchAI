@@ -56,5 +56,16 @@ def test_mcp_server_lists_tools():
         "query_trials",
         "get_drug_profile",
         "get_landscape",
+        "recent_updates",
         "ask",
     }
+
+
+def test_status_and_updates(client):
+    status = client.get("/status").json()
+    assert status["last_update"] and status["counts"]["trials"] > 0
+    body = client.get("/updates", params={"days": 365, "limit": 5}).json()
+    assert body["days"] == 365 and len(body["changes"]) <= 5
+    assert all(c["url"].startswith("https://") for c in body["changes"])
+    assert client.get("/updates", params={"drug": "aspirin"}).status_code == 404
+    assert client.get("/updates", params={"change_type": "bogus"}).status_code == 422

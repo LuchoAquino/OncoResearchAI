@@ -58,10 +58,9 @@ class TrialIn(BaseModel):
     completion_date: date | None = None
     enrollment: int | None = None
     has_results: bool = False
+    last_update_posted: date | None = None
     interventions: list[InterventionIn] = Field(default_factory=list)
-    reference_pmids: list[str] = Field(
-        default_factory=list
-    )  # solo para enlazar, no se guarda
+    reference_pmids: list[str] = Field(default_factory=list)  # para enlazar artículos
 
     @classmethod
     def from_raw(cls, study: dict) -> "TrialIn":
@@ -88,6 +87,9 @@ class TrialIn(BaseModel):
             ),
             enrollment=design.get("enrollmentInfo", {}).get("count"),
             has_results=bool(study.get("hasResults")),
+            last_update_posted=parse_partial_date(
+                status.get("lastUpdatePostDateStruct", {}).get("date")
+            ),
             interventions=[
                 InterventionIn(
                     name=i["name"],
@@ -116,6 +118,12 @@ class PublicationIn(BaseModel):
     pub_types: list[str] = Field(default_factory=list)
     is_open_access: bool = False
     cited_by_count: int | None = None
+    first_index_date: date | None = None
+
+    @property
+    def title_key(self) -> str:
+        """Título sin signos ni mayúsculas + año: el mismo artículo con distinto id."""
+        return f"{re.sub(r'[^a-z0-9]', '', self.title.lower())}|{self.pub_year or ''}"
 
     @classmethod
     def from_raw(cls, r: dict) -> "PublicationIn":
@@ -132,6 +140,7 @@ class PublicationIn(BaseModel):
             pub_types=r.get("pubTypeList", {}).get("pubType", []),
             is_open_access=r.get("isOpenAccess") == "Y",
             cited_by_count=int(r["citedByCount"]) if r.get("citedByCount") else None,
+            first_index_date=parse_partial_date(r.get("firstIndexDate")),
         )
 
 

@@ -3,20 +3,26 @@
 Convenciones:
 - `source_run` guarda la carpeta de datos crudos de la que salió cada fila (trazabilidad).
 - Los campos que pueden faltar en la fuente son `| None`: lo desconocido es NULL, no "".
+- Seguimiento de cambios (carga incremental): `content_hash` resume el registro tal como llegó
+  de la fuente; `first_seen_at` / `updated_at` dicen cuándo apareció y cuándo cambió por última
+  vez (NULL en las filas cargadas antes de existir el seguimiento).
 """
 
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy import (
     ARRAY,
     JSON,
+    BigInteger,
     Boolean,
     Date,
+    DateTime,
     Float,
     ForeignKey,
     Integer,
     String,
     Text,
+    func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -25,8 +31,16 @@ class Base(DeclarativeBase):
     pass
 
 
+class Tracked:
+    """Columnas de seguimiento comunes a ensayos, artículos y fichas."""
+
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 # ---------------------------------------------------------------- ensayos clínicos
-class Trial(Base):
+class Trial(Tracked, Base):
     __tablename__ = "trials"
 
     nct_id: Mapped[str] = mapped_column(String(11), primary_key=True)
@@ -47,6 +61,13 @@ class Trial(Base):
     completion_date: Mapped[date | None] = mapped_column(Date)
     enrollment: Mapped[int | None] = mapped_column(Integer)
     has_results: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Fecha en que ClinicalTrials.gov publicó el último cambio de la ficha.
+    last_update_posted: Mapped[date | None] = mapped_column(Date)
+    # PMIDs que el ensayo cita entre sus referencias: sirven para enlazarlo con artículos que
+    # lleguen más tarde (ver load.link_trials_publications).
+    reference_pmids: Mapped[list[str]] = mapped_column(
+        ARRAY(String(16)), default=list, server_default="{}"
+    )
     source_run: Mapped[str] = mapped_column(String(64))
 
     interventions: Mapped[list["TrialIntervention"]] = relationship(
@@ -71,7 +92,7 @@ class TrialIntervention(Base):
 
 
 # ---------------------------------------------------------------- literatura
-class Publication(Base):
+class Publication(Tracked, Base):
     __tablename__ = "publications"
 
     # "MED:42678759", "PPR:PPR123"...  PMID y DOI pueden faltar (preprints), así que
@@ -87,11 +108,15 @@ class Publication(Base):
     pub_types: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list)
     is_open_access: Mapped[bool] = mapped_column(Boolean, default=False)
     cited_by_count: Mapped[int | None] = mapped_column(Integer)
+    # Cuándo lo indexó Europe PMC por primera vez (≈ cuándo apareció).
+    first_index_date: Mapped[date | None] = mapped_column(Date)
+    # Título normalizado + año: detecta el mismo artículo con otro id (preprint y publicado).
+    title_key: Mapped[str | None] = mapped_column(Text, index=True)
     source_run: Mapped[str] = mapped_column(String(64))
 
 
 # ---------------------------------------------------------------- fichas técnicas (FDA)
-class Label(Base):
+class Label(Tracked, Base):
     __tablename__ = "labels"
 
     set_id: Mapped[str] = mapped_column(
@@ -234,3 +259,116 @@ class PublicationExtraction(Base):
         ARRAY(String(16)), default=list
     )
     raw_output: Mapped[dict] = mapped_column(JSON)
+
+
+# ---------------------------------------------------------------- carga incremental
+class AppliedRun(Base):
+    """Qué descargas crudas (data/raw/<fuente>/<carpeta>) ya se cargaron en la base."""
+
+    __tablename__ = "applied_runs"
+
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    run_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8))  # full | delta
+    n_records: Mapped[int] = mapped_column(Integer)
+    source_meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    applied_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class Change(Base):
+    """Un cambio que merece contarse (pestaña "What's new"). Solo cambios con significado:
+    un recuento de citas que sube no se registra; un ensayo que pasa a reclutar, sí.
+
+    change_type: new | status_change | phase_change | results_posted | preprint_published |
+                 label_updated | removed
+    Se conserva aunque el documento se borre después (es el historial).
+    """
+
+    __tablename__ = "changes"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    detected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    source_run: Mapped[str] = mapped_column(String(64))
+    entity: Mapped[str] = mapped_column(String(16))  # trial | publication | label
+    entity_id: Mapped[str] = mapped_column(String(64), index=True)
+    change_type: Mapped[str] = mapped_column(String(24), index=True)
+    title: Mapped[str | None] = mapped_column(Text)  # para mostrarlo sin otra consulta
+    old_value: Mapped[str | None] = mapped_column(Text)
+    new_value: Mapped[str | None] = mapped_column(Text)
+    # Cuándo ocurrió en la fuente (última actualización del ensayo, indexado del artículo...).
+    source_date: Mapped[date | None] = mapped_column(Date)
+
+
+class IndexedDoc(Base):
+    """Qué versión de cada documento está indexada en cada colección de Qdrant.
+
+    `doc_hash` resume todo lo que va a Qdrant (texto + metadatos como fármacos o estado): si el
+    documento cambia en Postgres, su hash ya no coincide y el indexado incremental lo rehace.
+    Los PDFs de congresos no están aquí: tienen su propio script (ingestion/manual_pdfs.py).
+    """
+
+    __tablename__ = "indexed_docs"
+
+    collection: Mapped[str] = mapped_column(String(64), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(16))  # trial | publication | label
+    doc_hash: Mapped[str] = mapped_column(String(64))
+    n_chunks: Mapped[int] = mapped_column(Integer)
+    indexed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class PipelineRun(Base):
+    """Una ejecución de la actualización diaria (onco_research_ai.pipeline).
+
+    status: running | ok | warning (terminó, pero alguna descarga fue parcial) | failed.
+    La UI toma de aquí la fecha de "datos actualizados el ...": el último ok/warning.
+    """
+
+    __tablename__ = "pipeline_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(8), default="running")
+    trigger: Mapped[str] = mapped_column(
+        String(16), default="manual"
+    )  # schedule | manual
+    step: Mapped[str | None] = mapped_column(String(16))  # último paso empezado
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class AskUsage(Base):
+    """Preguntas al agente por persona y día (despliegue público). `client` es un hash de la IP
+    con un secreto: la IP nunca se guarda."""
+
+    __tablename__ = "ask_usage"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    client: Mapped[str] = mapped_column(String(32), primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AnswerCache(Base):
+    """Respuestas ya dadas. La clave incluye la versión de los datos (fecha de la última
+    actualización): tras cada actualización diaria, las respuestas viejas dejan de usarse."""
+
+    __tablename__ = "answer_cache"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    question: Mapped[str] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(String(16))
+    data_version: Mapped[str] = mapped_column(String(40))
+    result: Mapped[dict] = mapped_column(JSON)
+    hits: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )

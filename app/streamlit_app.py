@@ -1,18 +1,31 @@
-"""OncoResearchAI interface (Streamlit). It uses the REST API and never touches the database.
+"""OncoResearchAI interface (Streamlit).
 
-uv run streamlit run app/streamlit_app.py      (with the API running on port 8000)
+    uv run streamlit run app/streamlit_app.py
+
+Two ways to reach the data and the agent:
+- API_URL set (e.g. http://localhost:8000): through the REST API, as a separate process.
+- API_URL empty (default, and on Streamlit Community Cloud, which runs a single process): the
+  interface calls the project's code directly (onco_research_ai.service), same functions.
 """
 
 import html
+import json
 import os
 import re
+import sys
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 import altair as alt
 import httpx
 import pandas as pd
 import streamlit as st
 
-API = os.getenv("API_URL", "http://localhost:8000")
+API = os.getenv("API_URL", "").rstrip("/")
+try:  # en Streamlit Cloud el paquete no se instala: se importa desde src/
+    import onco_research_ai  # noqa: F401
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 st.set_page_config(
     page_title="OncoResearchAI", page_icon=":material/biotech:", layout="wide"
 )
@@ -143,6 +156,12 @@ a {{ color: {T["blue"]}; text-decoration-color: {T["blue"]}; text-underline-offs
   margin-top: 6px; }}
 .src .snip {{ font-size: .94rem; color: {T["muted"]}; margin-top: 8px; line-height: 1.55;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }}
+.src .delta {{ font-size: .92rem; color: {T["ink"]}; margin-top: 6px; }}
+.src .delta s {{ color: {T["muted"]}; }}
+.updated {{ display: inline-flex; align-items: center; gap: 8px; font-size: .95rem; color: {T["muted"]};
+  margin: .8rem 0 1rem; }}
+.updated i {{ width: 8px; height: 8px; border-radius: 50%; background: #1baf7a; }}
+.updated.stale i {{ background: {T["accent"]}; }}
 .steps {{ font-size: .92rem; color: {T["muted"]}; line-height: 1.7; margin-top: .4rem; }}
 .steps b {{ color: {T["blue"]}; font-weight: 600; }}
 .takeaways {{ border-left: 4px solid {T["blue"]}; background: {T["blue_soft"]}; border-radius: 0 10px 10px 0;
@@ -321,22 +340,88 @@ def styled(chart: alt.Chart, height: int = 320) -> alt.Chart:
     )
 
 
-# ---------------------------------------------------------------- API access
+# ---------------------------------------------------------------- data access
+class LimitReached(Exception):
+    """No questions left today (public deployment)."""
+
+
+def client_id() -> str:
+    """Who is asking: their IP (hashed before it is stored, see service.client_key)."""
+    ip = getattr(st.context, "ip_address", None)
+    forwarded = (st.context.headers or {}).get("X-Forwarded-For", "")
+    # Sin IP (p. ej. localhost) todos comparten un cupo: un id por sesión se saltaría el
+    # límite con solo recargar la página.
+    return ip or forwarded.split(",")[0].strip() or "unknown"
+
+
+def call(path: str, params: dict | None = None, method: str = "GET", timeout=60):
+    """One entry point for the interface, with the API or without it."""
+    params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+    if API:
+        headers = {"X-Forwarded-For": client_id()}
+        if method == "GET":
+            r = httpx.get(
+                f"{API}{path}", params=params, headers=headers, timeout=timeout
+            )
+        else:
+            r = httpx.post(
+                f"{API}{path}", json=params, headers=headers, timeout=timeout
+            )
+        if r.status_code == 429:
+            raise LimitReached(r.json().get("detail", "No questions left today."))
+        r.raise_for_status()
+        return r.json()
+    return json.loads(
+        json.dumps(_local(path, params), default=str)
+    )  # igual que por HTTP
+
+
+def _local(path: str, p: dict):
+    from onco_research_ai import service
+    from onco_research_ai.storage import queries
+
+    if path.startswith("/drugs/"):
+        profile = queries.drug_profile(path.removeprefix("/drugs/"))
+        if profile is None:
+            raise LookupError(f"Unknown drug: {path.removeprefix('/drugs/')}")
+        return profile
+    if path == "/ask":
+        try:
+            return service.ask(p["question"], p.get("model"), client_id())
+        except service.LimitReached as exc:
+            raise LimitReached(str(exc)) from None
+    routes = {
+        "/health": service.health,
+        "/drugs": queries.list_drugs,
+        "/status": queries.data_status,
+        "/landscape": queries.landscape,
+        "/models": service.models,
+        "/updates": lambda: service.updates(**p),
+        "/search": lambda: service.search(**p),
+        "/quota": lambda: {"quota": service.quota(client_id())},
+    }
+    return routes[path]()
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get(path: str, **params):
-    r = httpx.get(
-        f"{API}{path}", params={k: v for k, v in params.items() if v}, timeout=60
-    )
-    r.raise_for_status()
-    return r.json()
+    return call(path, params)
 
 
 def fetch_models() -> list[dict]:
     """Estado y uso de los modelos. Sin caché: el uso cambia con cada pregunta."""
     try:
-        return httpx.get(f"{API}/models", timeout=10).json()
+        return call("/models", timeout=10)
     except Exception:  # noqa: BLE001
         return []
+
+
+def fetch_quota() -> dict | None:
+    """Questions left today for this person (None: no limits, local use)."""
+    try:
+        return call("/quota", timeout=10)["quota"]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def usage_card(m: dict, selected: bool) -> str:
@@ -379,9 +464,7 @@ def usage_card(m: dict, selected: bool) -> str:
 
 
 def post(path: str, body: dict, timeout: int = 180):
-    r = httpx.post(f"{API}{path}", json=body, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    return call(path, body, method="POST", timeout=timeout)
 
 
 def source_html(s: dict, score: float | None = None) -> str:
@@ -413,18 +496,46 @@ def chips(items: list[tuple[str, str]]) -> str:
     )
 
 
-# ---------------------------------------------------------------- API check
+# ---------------------------------------------------------------- startup check
 try:
     health = get("/health")
-except Exception:  # noqa: BLE001
-    st.error(
-        f"The interface cannot reach the API at {API}. Start it in another terminal with "
-        "`make api` (or `uv run uvicorn onco_research_ai.api.main:app --port 8000`) and "
-        "reload this page."
-    )
+except Exception as exc:  # noqa: BLE001
+    if API:
+        st.error(
+            f"The interface cannot reach the API at {API}. Start it in another terminal "
+            "with `make api`, or leave API_URL empty to run without it, and reload this page."
+        )
+    else:
+        st.error(
+            "The interface cannot reach the database or the search index "
+            f"({type(exc).__name__}). Locally, start them with `make up`."
+        )
     st.stop()
 pg = health["postgres"]
 DRUGS = get("/drugs")
+try:
+    STATUS = get("/status")
+except Exception:  # noqa: BLE001
+    STATUS = {}
+
+
+def when(iso: str | None, with_time: bool = False) -> str:
+    """'2026-12-21T13:27:12+00:00' -> '21 Dec 2026' (o con hora UTC)."""
+    if not iso:
+        return "unknown"
+    d = datetime.fromisoformat(iso)
+    if not with_time or not isinstance(d, datetime) or len(iso) <= 10:
+        return f"{d.day} {d:%b %Y}"
+    return f"{d.day} {d.astimezone(UTC):%b %Y, %H:%M} UTC"
+
+
+def days_ago(iso: str | None) -> int | None:
+    if not iso:
+        return None
+    return (date.today() - datetime.fromisoformat(iso).date()).days
+
+
+LAST_UPDATE = STATUS.get("last_update")
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -465,7 +576,8 @@ with st.sidebar:
         f"""<div class="side-stats" style="margin-top:1rem">
 <b>{num(pg["trials"])}</b> clinical trials (ClinicalTrials.gov)<br>
 <b>{num(pg["publications"])}</b> scientific articles (Europe PMC)<br>
-<b>{pg["labels"]}</b> FDA labels</div>""",
+<b>{pg["labels"]}</b> FDA labels<br>
+Data updated <b>{when(LAST_UPDATE)}</b></div>""",
         unsafe_allow_html=True,
     )
     with st.expander(f"Tracked drugs ({len(DRUGS)})"):
@@ -483,9 +595,10 @@ with st.sidebar:
             "Questions about other drugs are answered only from what the texts say."
         )
 
-tab_ask, tab_land, tab_drug, tab_search = st.tabs(
+tab_ask, tab_new, tab_land, tab_drug, tab_search = st.tabs(
     [
         ":material/forum: Ask",
+        ":material/update: What's new",
         ":material/monitoring: Competitive landscape",
         ":material/medication: Drug profile",
         ":material/search: Search documents",
@@ -532,9 +645,21 @@ by a source, or what to review.</span></div>
         unsafe_allow_html=True,
     )
 
+    quota = fetch_quota()  # None: no limits (local use)
+    out_of_questions = quota is not None and quota["left"] == 0
     question = st.chat_input(
-        "Type your question, for example: which relatlimab trials are active?"
+        "No questions left today. The examples below still work if already answered."
+        if out_of_questions
+        else "Type your question, for example: which relatlimab trials are active?",
+        disabled=out_of_questions,
     )
+    if quota is not None:
+        st.caption(
+            "The app used all its free questions for today. It opens again at 00:00 UTC."
+            if quota["global_exhausted"]
+            else f"{quota['left']} of {quota['limit']} questions left today. Repeated "
+            "questions are free. The count resets at 00:00 UTC."
+        )
     clicked = None
     if not st.session_state.history:  # empty state: show what can be asked
         cols = st.columns(3, gap="large")
@@ -571,8 +696,13 @@ by a source, or what to review.</span></div>
                     expanded=False,
                 )
                 st.rerun()  # redraw without the examples and with the answer on top
+            except LimitReached as exc:
+                status.update(
+                    label="No questions left today", state="error", expanded=True
+                )
+                st.warning(str(exc))
             except Exception as exc:  # noqa: BLE001
-                status.update(label="Could not answer", state="error")
+                status.update(label="Could not answer", state="error", expanded=True)
                 st.error(
                     f"The assistant failed ({exc}). If it says 429, the free Groq per-minute "
                     "quota ran out: wait a minute and try again."
@@ -587,6 +717,8 @@ by a source, or what to review.</span></div>
         )
         c = res["check"]
         badges = [("accent", ROUTE[res["route"]])]
+        if res.get("cached"):
+            badges.append(("ok", "Same question answered before, with today's data"))
         llm = res.get("llm")
         if llm:
             names = {k: MODEL_LABEL.get(k, k) for k in llm["answered_by"]}
@@ -1002,6 +1134,159 @@ with tab_drug:
             )
         if not p["fda_labels"]:
             st.caption("No linked FDA label.")
+
+# ---------------------------------------------------------------- 2b. what's new (antes que la búsqueda: esta carga modelos y tarda)
+CHANGE_LABEL = {
+    "new": "New",
+    "status_change": "Status changed",
+    "phase_change": "Phase changed",
+    "results_posted": "Results posted",
+    "preprint_published": "Preprint published in a journal",
+    "replaced": "Replaced by a newer version",
+    "label_updated": "Label updated",
+    "removed": "No longer in the source",
+}
+CHANGE_CHIP = {"new": "ok", "results_posted": "ok", "removed": "warn"}
+SECTIONS = [
+    ("trial", "Clinical trials"),
+    ("publication", "Articles"),
+    ("label", "FDA labels"),
+]
+PER_SECTION = 30
+
+
+def plain_title(t: str | None) -> str:
+    """Los títulos de Europe PMC traen entidades y etiquetas (&lt;sup&gt;+&lt;/sup&gt;)."""
+    return re.sub(r"<[^>]+>", "", html.unescape(t or "")).strip() or "Untitled"
+
+
+def readable(value: str | None) -> str:
+    return ", ".join(CODES.get(v.strip(), v.strip()) for v in (value or "").split(","))
+
+
+def change_html(c: dict) -> str:
+    kind = c["change_type"]
+    delta = ""
+    if kind in ("status_change", "phase_change") and c["old_value"]:
+        delta = f"<s>{esc(readable(c['old_value']))}</s> → <b>{esc(readable(c['new_value']))}</b>"
+    elif kind == "label_updated" and c["new_value"]:
+        delta = f"Version {esc(c['old_value'])} → <b>{esc(c['new_value'])}</b>"
+    elif kind in ("preprint_published", "replaced") and c["old_value"]:
+        delta = f"Previous version: {esc(c['old_value'])}"
+    meta = " · ".join(
+        x
+        for x in (
+            c["entity_id"],
+            f"at the source {when(c['source_date'])}" if c.get("source_date") else None,
+            f"detected {when(c['detected_at'])}",
+        )
+        if x
+    )
+    drugs = c.get("drugs") or []
+    return (
+        f'<div class="src s-{esc(c["entity"])}"><div class="top">'
+        f'<span class="kind">{esc(SOURCE_KIND[c["entity"]])}</span>'
+        + chips([(CHANGE_CHIP.get(kind, "accent"), CHANGE_LABEL.get(kind, kind))])
+        + "</div>"
+        f'<a href="{esc(c["url"])}" target="_blank" rel="noopener">{esc(plain_title(c["title"]))}</a>'
+        + (f'<div class="delta">{delta}</div>' if delta else "")
+        + f'<div class="meta">{esc(meta)}</div>'
+        + (chips([("", d) for d in drugs]) if drugs else "")
+        + "</div>"
+    )
+
+
+with tab_new:
+    age = days_ago(LAST_UPDATE)
+    stale = age is None or age > 2
+    # fecha de los datos según cada fuente (ClinicalTrials.gov y openFDA la publican)
+    sources = " · ".join(
+        f"{s['name']} as of {when(meta)}"
+        for s in STATUS.get("sources", [])
+        if (
+            meta := (s.get("source_meta") or {}).get("dataTimestamp")
+            or (s.get("source_meta") or {}).get("last_updated")
+        )
+    )
+    st.markdown(
+        '<div class="hero"><div class="eyebrow">What\'s new</div>'
+        "<h1>What changed in the data</h1>"
+        "<p>Every day the app downloads what changed in ClinicalTrials.gov, Europe PMC and "
+        "openFDA. These are the changes that matter: new trials and articles, trials that "
+        "start or stop recruiting, change phase or post results, and updated FDA labels.</p>"
+        f'<div class="updated{" stale" if stale else ""}"><i></i>'
+        f"Data updated {esc(when(LAST_UPDATE, with_time=True))}"
+        + (f" · {esc(sources)}" if sources else "")
+        + "</div></div>",
+        unsafe_allow_html=True,
+    )
+    f = st.columns([1, 1, 2])
+    window = f[0].selectbox(
+        "Period",
+        [7, 30, 90, 365],
+        index=1,
+        key="new-days",
+        format_func=lambda d: f"Last {d} days" if d < 365 else "Last year",
+    )
+    new_drug = f[1].selectbox(
+        "Drug", ["All", *[d["name"] for d in DRUGS]], key="new-drug"
+    )
+    kinds = f[2].multiselect(
+        "Kind of change",
+        list(CHANGE_LABEL),
+        format_func=CHANGE_LABEL.get,
+        key="new-kinds",
+        placeholder="All kinds",
+    )
+    data = get(
+        "/updates",
+        days=window,
+        drug=None if new_drug == "All" else new_drug,
+        limit=1000,
+    )
+    counts = {(r["entity"], r["change_type"]): r["n"] for r in data["summary"]}
+
+    def total(entity: str, *types: str) -> int:
+        return sum(
+            n
+            for (e, t), n in counts.items()
+            if e == entity and (not types or t in types)
+        )
+
+    m = st.columns(4)
+    m[0].metric("New trials", total("trial", "new"))
+    m[1].metric(
+        "Trials that changed",
+        total("trial", "status_change", "phase_change", "results_posted"),
+    )
+    m[2].metric("New articles", total("publication", "new", "preprint_published"))
+    m[3].metric("FDA label changes", total("label"))
+
+    changes = [c for c in data["changes"] if not kinds or c["change_type"] in kinds]
+    if not changes:
+        st.info(
+            "Nothing changed in this period with these filters. Try a longer period or "
+            "another drug."
+        )
+    for entity, heading in SECTIONS:
+        rows = [c for c in changes if c["entity"] == entity]
+        if not rows:
+            continue
+        st.subheader(f"{heading} ({len(rows)})")
+        cols = st.columns(2, gap="medium")
+        for i, c in enumerate(rows[:PER_SECTION]):
+            cols[i % 2].markdown(change_html(c), unsafe_allow_html=True)
+        if len(rows) > PER_SECTION:
+            st.caption(
+                f"Showing the latest {PER_SECTION} of {len(rows)}. Pick a drug or a kind "
+                "of change to narrow the list."
+            )
+    st.caption(
+        "A change is detected when the daily download differs from the previous one. "
+        '"At the source" is when the source itself recorded the change. Drug tags show '
+        "the tracked drugs each document mentions."
+    )
+
 
 # ---------------------------------------------------------------- 4. search documents
 with tab_search:

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from onco_research_ai.retrieval.bm25 import BM25Index
+from onco_research_ai.retrieval.bm25 import BM25Search
 from onco_research_ai.retrieval.embedder import DEVICE, Embedder
 from onco_research_ai.storage import vectorstore
 
@@ -71,7 +71,7 @@ class Retriever:
         candidates: int = 50,
         rerank_top: int = 20,
         embedder: Embedder | None = None,
-        bm25: BM25Index | None = None,
+        bm25: BM25Search | None = None,
         reranker: Reranker | None = None,
     ):
         self.model_key, self.mode, self.candidates = model_key, mode, candidates
@@ -82,7 +82,9 @@ class Retriever:
         self.embedder = embedder or (
             Embedder(model_key, queries_only=True) if needs_dense else None
         )
-        self.bm25 = bm25 or (BM25Index.load() if mode in ("bm25", "hybrid") else None)
+        self.bm25 = bm25 or (
+            BM25Search(self.client) if mode in ("bm25", "hybrid") else None
+        )
         self.reranker = (reranker or Reranker()) if rerank else None
 
     def _dense(self, query: str, k: int, filters: dict) -> list[Hit]:
