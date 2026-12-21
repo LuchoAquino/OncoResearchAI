@@ -1,5 +1,5 @@
 # Atajos para todo el flujo. `make help` lista los comandos.
-.PHONY: help up install ingest load quality index index-medcpt bm25 pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
+.PHONY: help up install migrate snapshot restore ingest load quality index index-medcpt bm25 pdfs extract eval-retrieval eval-generation api mcp ui test lint pipeline
 
 help:  ## Lista los comandos
 	@grep -E "^[a-z-]+:.*##" $(MAKEFILE_LIST) | awk -F ":.*## " '{printf "  make %-16s %s\n", $$1, $$2}'
@@ -10,6 +10,12 @@ install:  ## Instala las dependencias
 	uv sync
 ingest:  ## Descarga los datos de las APIs a data/raw/
 	uv run python -m onco_research_ai.ingestion all
+migrate:  ## Aplica las migraciones pendientes del esquema (Alembic)
+	uv run alembic upgrade head
+snapshot:  ## Instantánea de Postgres + Qdrant + BM25: make snapshot NAME=2026-12-baseline
+	scripts/snapshot.sh create data/snapshots/$(NAME)
+restore:  ## Restaura una instantánea: make restore NAME=2026-12-baseline
+	scripts/snapshot.sh restore data/snapshots/$(NAME)
 load:  ## Carga, limpia y enlaza los datos en Postgres
 	uv run python -m onco_research_ai.storage.load
 quality:  ## Informe de calidad de datos (eval/reports/)

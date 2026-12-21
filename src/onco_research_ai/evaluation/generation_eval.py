@@ -5,7 +5,7 @@ Métricas automáticas (sin LLM):
 - citas válidas: ninguna cita a una fuente inexistente.
 - números con respaldo: todos los números de la respuesta aparecen en las fuentes.
 - acierto (solo preguntas con respuesta conocida): la respuesta contiene el dato de referencia,
-  calculado con SQL escrito a mano.
+  calculado con SQL escrito a mano al evaluar (ver `Reference`).
 LLM como juez (fidelidad): otro LLM descompone la respuesta en afirmaciones y comprueba cuántas
 están respaldadas por las fuentes que vio el agente. Sesgo conocido: el juez es el mismo modelo
 que el generador, así que tiende a ser indulgente; es una señal, no la verdad.
@@ -14,81 +14,136 @@ que el generador, así que tiende a ser indulgente; es una señal, no la verdad.
 import json
 import logging
 import time
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 from pydantic import BaseModel
+from sqlalchemy import text
 
 from onco_research_ai.agent.graph import ask
 from onco_research_ai.llm.client import complete_json
+from onco_research_ai.storage.db import get_engine
 
 logger = logging.getLogger(__name__)
 
+ACTIVE = "('RECRUITING','NOT_YET_RECRUITING','ACTIVE_NOT_RECRUITING','ENROLLING_BY_INVITATION')"
+
+
+@dataclass(frozen=True)
+class Reference:
+    """Respuesta conocida, calculada con SQL escrito a mano EN EL MOMENTO de evaluar.
+
+    Los datos se actualizan a diario: una cifra fija en el código dejaría de ser cierta y la
+    evaluación fallaría sin que el agente hubiera empeorado.
+    kind: "value"  -> la primera celda debe aparecer en la respuesta;
+          "row"    -> cada celda de la primera fila debe aparecer;
+          "any_of" -> basta con que aparezca un valor de la primera columna.
+    """
+
+    sql: str
+    kind: str = "value"
+
+    def expected(self, conn) -> list[list[str]]:
+        """Grupos de textos: de cada grupo debe aparecer al menos uno en la respuesta."""
+        rows = conn.execute(text(self.sql)).all()
+        if not rows:
+            return [[]]
+        if self.kind == "value":
+            return [[str(rows[0][0])]]
+        if self.kind == "row":
+            return [[str(v)] for v in rows[0]]
+        return [[str(r[0]) for r in rows]]
+
+
+def _trials_of(drug_filter: str, where: str) -> str:
+    return (
+        "select count(distinct t.nct_id) from trials t join trial_drugs td using (nct_id) "
+        f"join drugs d on d.id = td.drug_id where {drug_filter} and {where}"
+    )
+
+
 QUESTIONS = [
-    # (pregunta, ruta esperada, textos que deben aparecer: basta con uno de cada lista interna)
+    # (pregunta, ruta esperada, respuesta de referencia o None si no hay una única correcta)
     (
         "¿Cuántos ensayos clínicos de fase 3 con pembrolizumab están reclutando actualmente?",
         "sql",
-        [["8"]],
+        Reference(
+            _trials_of(
+                "d.canonical_name = 'pembrolizumab'",
+                "'PHASE3' = any(t.phases) and t.overall_status = 'RECRUITING'",
+            )
+        ),
     ),
     (
         "How many clinical trials of the tracked drugs are sponsored by Bristol-Myers Squibb?",
         "sql",
-        [["73"]],
+        Reference(_trials_of("true", "t.sponsor_name ilike '%bristol%'")),
     ),
     (
         "¿Qué fármaco anti-PD-1 tiene más ensayos de fase 3 y cuántos?",
         "sql",
-        [["nivolumab"], ["41"]],
+        Reference(
+            "select d.canonical_name, count(distinct t.nct_id) as n from trials t "
+            "join trial_drugs td using (nct_id) join drugs d on d.id = td.drug_id "
+            "where d.mechanism = 'anti-PD-1' and 'PHASE3' = any(t.phases) "
+            "group by 1 order by n desc, 1",
+            "row",
+        ),
     ),
     (
         "List the active phase 3 trials that include relatlimab.",
         "sql",
-        [
-            [
-                "NCT05625399",
-                "NCT06624644",
-                "NCT06743126",
-                "NCT06112314",
-                "NCT06264180",
-                "NCT06246916",
-                "NCT03470922",
-            ]
-        ],
+        Reference(
+            "select distinct t.nct_id from trials t join trial_drugs td using (nct_id) "
+            "join drugs d on d.id = td.drug_id where d.canonical_name = 'relatlimab' "
+            f"and 'PHASE3' = any(t.phases) and t.overall_status in {ACTIVE} order by 1",
+            "any_of",
+        ),
     ),
     (
         "What are the main mechanisms of resistance to BRAF inhibitors in melanoma?",
         "search",
-        [],
+        None,
     ),
     (
         "¿Qué resultados de supervivencia mostró el ensayo COLUMBUS con encorafenib y binimetinib?",
         "search",
-        [],
+        None,
     ),
-    ("What adverse reactions are listed in the FDA label of Braftovi?", "search", []),
+    ("What adverse reactions are listed in the FDA label of Braftovi?", "search", None),
     (
         "¿Cuál es la dosis recomendada de dabrafenib según su ficha técnica?",
         "search",
-        [],
+        None,
     ),
     (
         "What is known about relatlimab plus nivolumab efficacy in previously untreated melanoma?",
         "search",
-        [],
+        None,
     ),
     (
         "¿Qué toxicidades inmunorrelacionadas se describen con ipilimumab más nivolumab?",
         "search",
-        [],
+        None,
     ),
-    ("¿Qué ensayos de fase 3 con relatlimab están activos y qué evalúan?", "both", []),
+    (
+        "¿Qué ensayos de fase 3 con relatlimab están activos y qué evalúan?",
+        "both",
+        None,
+    ),
     (
         "Which recruiting trials combine a BRAF inhibitor with a MEK inhibitor, and what do they test?",
         "both",
-        [],
+        None,
     ),
 ]
+
+
+def is_correct(answer: str, must: list[list[str]]) -> bool:
+    """De cada grupo de textos esperados, al menos uno aparece en la respuesta."""
+    low = answer.lower()
+    return all(any(m.lower() in low for m in group) for group in must)
 
 
 class Judgement(BaseModel):
@@ -116,14 +171,14 @@ ANSWER:
 
 def main() -> None:
     rows = []
-    for q, expected_route, must in QUESTIONS:
+    for q, expected_route, reference in QUESTIONS:
+        must = None
+        if reference:
+            with get_engine().connect() as conn:
+                must = reference.expected(conn)
         out = ask(q)
         c = out["check"]
-        correct = None
-        if must:
-            correct = all(
-                any(m.lower() in out["answer"].lower() for m in group) for group in must
-            )
+        correct = None if must is None else is_correct(out["answer"], must)
         judge = complete_json(
             [
                 {
@@ -144,6 +199,7 @@ def main() -> None:
                 "invalid": c["invalid"],
                 "unsupported_numbers": c["unsupported_numbers"],
                 "correct": correct,
+                "expected": must,
                 "faithfulness": judge.claims_supported / judge.claims_total
                 if judge.claims_total
                 else 1.0,

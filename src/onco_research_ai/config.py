@@ -8,7 +8,10 @@ class Settings(BaseSettings):
     postgres_user: str
     postgres_password: str
     postgres_db: str
+    # "localhost" en desarrollo; dentro de Docker, el nombre del servicio ("postgres", "qdrant").
+    postgres_host: str = "localhost"
     postgres_port: int = 5432
+    qdrant_host: str = "localhost"
     qdrant_http_port: int = 6333
     groq_api_key: str = ""
     gemini_api_key: str = ""
@@ -21,14 +24,14 @@ class Settings(BaseSettings):
             "postgresql+psycopg",
             username=self.postgres_user,
             password=self.postgres_password,
-            host="localhost",
+            host=self.postgres_host,
             port=self.postgres_port,
             database=self.postgres_db,
         )
 
     @property
     def qdrant_url(self) -> str:
-        return f"http://localhost:{self.qdrant_http_port}"
+        return f"http://{self.qdrant_host}:{self.qdrant_http_port}"
 
 
 settings = Settings()
